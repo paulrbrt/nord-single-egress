@@ -19,3 +19,7 @@ composer.lock
 /.vscode/
 *.swp
 .DS_Store
+
+# local agent doctrine — never published (AGENTS.md too)
+/.agents/
+/AGENTS.md
