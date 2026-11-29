@@ -1,0 +1,171 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * nord-egress — serve the single egress process, or talk to it.
+ *
+ *   nord-egress serve  --config=/path/to/config.php
+ *   nord-egress request --config=... --origin=https://api.example.com --url=...
+ *   nord-egress stats  --config=...
+ *   nord-egress handoff --config=...
+ *   nord-egress rotate --config=... --reason=pressure
+ */
+
+$root = dirname(__DIR__);
+spl_autoload_register(static function (string $class) use ($root): void {
+    if (str_starts_with($class, 'NordSingleEgress\\')) {
+        $file = $root . '/src/' . str_replace('\\', '/', substr($class, strlen('NordSingleEgress\\'))) . '.php';
+        if (is_file($file)) {
+            require $file;
+        }
+    }
+});
+
+use NordSingleEgress\Client;
+use NordSingleEgress\Config;
+use NordSingleEgress\LoginGate;
+use NordSingleEgress\Manager;
+use NordSingleEgress\Server;
+
+function usage(int $code): never
+{
+    $out = $code === 0 ? STDOUT : STDERR;
+    fwrite($out, <<<TXT
+    nord-egress <command> [options]
+
+      serve     run the single egress process (foreground; supervise it)
+      request   one HTTP request through the running process
+      stats     warm tunnels, rotations, gate state
+      handoff   close every tunnel and report the successor's warm-up cost
+      rotate    move to another exit now (respects the dwell)
+
+    Options
+      --config=PATH   required; a PHP file returning an array, or JSON
+      --origin=URL    request/stats grouping key (default: URL scheme+host)
+      --url=URL       request
+      --method=VERB   request (default GET)
+      --body=STRING   request body
+      --header=K:V    request header (repeatable)
+      --reason=TEXT   rotate reason
+      --json          print raw JSON
+
+    TXT);
+    exit($code);
+}
+
+$argv = $argv ?? [];
+$command = $argv[1] ?? '';
+if ($command === '' || in_array($command, ['-h', '--help', 'help'], true)) {
+    usage(0);
+}
+
+$options = [];
+for ($i = 2; $i < count($argv); $i++) {
+    $arg = $argv[$i];
+    if (!str_starts_with($arg, '--')) {
+        continue;
+    }
+    $pair = substr($arg, 2);
+    if (str_contains($pair, '=')) {
+        [$key, $value] = explode('=', $pair, 2);
+    } else {
+        $key = $pair;
+        $value = '1';
+    }
+    if ($key === 'header') {
+        $options['header'][] = $value;
+        continue;
+    }
+    $options[$key] = $value;
+}
+
+$configPath = (string)($options['config'] ?? '');
+if ($configPath === '') {
+    fwrite(STDERR, "nord-egress: --config is required\n");
+    usage(2);
+}
+
+try {
+    $config = Config::fromFile($configPath);
+    $asJson = isset($options['json']);
+
+    if ($command === 'serve') {
+        $manager = new Manager($config, new LoginGate($config->stateDir, $config->loginLimit, $config->loginWindowSeconds));
+        $server = new Server($manager, $config);
+        fwrite(STDERR, "nord-egress: serving on {$config->socketPath}\n");
+        $server->serve();
+        exit(0);
+    }
+
+    $client = new Client($config->socketPath);
+
+    if ($command === 'request') {
+        $url = (string)($options['url'] ?? '');
+        if ($url === '') {
+            throw new \InvalidArgumentException('--url is required');
+        }
+        $origin = (string)($options['origin'] ?? originOf($url));
+        $headers = [];
+        foreach ((array)($options['header'] ?? []) as $header) {
+            if (str_contains($header, ':')) {
+                [$name, $value] = explode(':', $header, 2);
+                $headers[trim($name)] = trim($value);
+            }
+        }
+        $response = $client->request(
+            $origin,
+            (string)($options['method'] ?? 'GET'),
+            $url,
+            $headers,
+            isset($options['body']) ? (string)$options['body'] : null,
+        );
+        if ($asJson) {
+            echo json_encode($response->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
+        } else {
+            echo $response->body, "\n";
+        }
+        exit($response->isOk() ? 0 : 1);
+    }
+
+    if ($command === 'stats') {
+        printJson($client->stats(), $asJson);
+        exit(0);
+    }
+
+    if ($command === 'handoff') {
+        printJson($client->handoff(), $asJson);
+        exit(0);
+    }
+
+    if ($command === 'rotate') {
+        printJson($client->rotate((string)($options['reason'] ?? 'cli')), $asJson);
+        exit(0);
+    }
+
+    fwrite(STDERR, "nord-egress: unknown command {$command}\n");
+    usage(2);
+} catch (\Throwable $e) {
+    fwrite(STDERR, 'nord-egress: ' . $e->getMessage() . "\n");
+    exit(1);
+}
+
+function originOf(string $url): string
+{
+    $parts = parse_url($url);
+    if (!is_array($parts) || !isset($parts['host'])) {
+        return $url;
+    }
+    return ($parts['scheme'] ?? 'https') . '://' . $parts['host'];
+}
+
+/** @param array<string, mixed> $data */
+function printJson(array $data, bool $asJson): void
+{
+    if ($asJson) {
+        echo json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
+        return;
+    }
+    echo json_encode($data, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+}

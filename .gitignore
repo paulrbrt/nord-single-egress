@@ -1,0 +1,21 @@
+# credentials and local state — never committed
+/config.php
+/state/
+*.sock
+*.pid
+
+# composer
+/vendor/
+composer.lock
+
+# test and coverage output
+/.phpunit.cache/
+/build/
+/coverage/
+*.log
+
+# editors
+/.idea/
+/.vscode/
+*.swp
+.DS_Store
