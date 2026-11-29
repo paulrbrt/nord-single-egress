@@ -1,5 +1,5 @@
 {
-    "name": "phrenotype/nord-single-egress",
+    "name": "paulrbrt/nord-single-egress",
     "description": "One egress process for a single-device VPN account: shared login gate, warm tunnel reuse, handoff and rotation, over a local socket. Keeps a NordVPN-style account within its concurrent-session and login-rate limits while many workers keep using it.",
     "type": "library",
     "license": "MIT",
@@ -38,8 +38,8 @@
         "test": "php tests/run.php"
     },
     "support": {
-        "issues": "https://github.com/phrenotype/nord-single-egress/issues",
-        "source": "https://github.com/phrenotype/nord-single-egress"
+        "issues": "https://github.com/paulrbrt/nord-single-egress/issues",
+        "source": "https://github.com/paulrbrt/nord-single-egress"
     },
     "config": {
         "sort-packages": true

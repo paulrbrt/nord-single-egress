@@ -10,7 +10,7 @@ PHP 8.1+, `ext-curl`, no runtime dependencies. Composer-installable, and the
 test suite runs offline.
 
 ```
-composer require phrenotype/nord-single-egress
+composer require paulrbrt/nord-single-egress
 ```
 
 ## The problem this solves
