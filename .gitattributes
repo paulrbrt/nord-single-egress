@@ -1,0 +1,9 @@
+# Keep the published dist clean: tests, examples and notes stay in the repo,
+# but a `composer require` download does not need them.
+/.github        export-ignore
+/tests          export-ignore
+/examples       export-ignore
+/docs           export-ignore
+/AGENTS.md      export-ignore
+/.gitignore     export-ignore
+/.gitattributes export-ignore
