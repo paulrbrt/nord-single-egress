@@ -106,6 +106,47 @@ production:
 {"warm_origins": 3, "warmup_budget_s": 180, "warm": [...]}
 ```
 
+## What this library deliberately does not decide
+
+It moves bytes through one exit. It has no opinion about your application:
+
+- **No budgets by default.** `request_timeout_seconds` is required, and a request
+  with no timeout is refused rather than silently given one. Tuning a timeout is
+  a configuration change in your project, never an edit to egress code — which
+  is the point of keeping the two separate.
+- **No retry policy beyond the tunnel.** A first transport failure is retried on
+  the same warm tunnel; a second means the tunnel is gone, so it rotates and
+  tries once more. What counts as an application failure is yours.
+- **No provider knowledge.** It does not know which API you call, what a payload
+  means, or how your app signs it. Any provider-specific adapter belongs in your
+  code, on top of `Manager`.
+- **No queue of requests.** Callers are admitted by `slots` and the login gate;
+  there is no work queue inside the process, and nothing is buffered on your
+  behalf.
+
+## Runs on shared hosting
+
+This was built for the kind of box where you get PHP and a cron entry and
+nothing else — no root, no systemd, no supervisor, no ability to install a
+daemon.
+
+- **No extensions beyond `curl` and `json`.** No `pcntl`, no `posix`, no
+  sockets extension: the unix socket is plain `stream_socket_server`.
+- **One process, no fork, no threads.** `serve` is foreground; if it dies, the
+  next cron tick restarts it.
+- **Cron-safe relaunch.** `serve` refuses to start when a live server already
+  answers on the socket, so a `* * * * *` entry cannot unlink a working socket
+  out from under live traffic. Use `--runtime=NN` to bound each run below the
+  host's process cap:
+
+  ```cron
+  * * * * * /usr/bin/php /path/bin/nord-egress serve --runtime=55 --config=/path/config.php
+  ```
+- **State lives in your app directory.** The socket, the gate lock and its state
+  file all live under `state_dir`; nothing needs a system path.
+- Small footprint: the process holds one tunnel table and a handful of
+  descriptors, so it fits a cheap shared plan alongside the website.
+
 ## Testing
 
 ```bash

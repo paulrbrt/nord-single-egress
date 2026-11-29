@@ -76,7 +76,13 @@ final class Manager
             $tunnel = $this->ensureTunnel($origin);
             $this->tunnels[$origin]['used'] = ($this->now)();
             try {
-                return $tunnel->request($method, $url, $headers, $body, $timeoutSeconds);
+                return $tunnel->request(
+                    $method,
+                    $url,
+                    $headers,
+                    $body,
+                    $timeoutSeconds ?? $this->config->requestTimeoutSeconds,
+                );
             } catch (TransportException $e) {
                 $last = $e;
                 $this->tunnels[$origin]['strikes']++;

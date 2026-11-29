@@ -68,12 +68,12 @@ function config(array $paths, string $stateDir, array $overrides = []): Config
         $paths,
         $stateDir,
         $stateDir . '/egress.sock',
+        (float)($overrides['timeout'] ?? 10.0),
         (int)($overrides['login_limit'] ?? 1),
         (int)($overrides['login_window'] ?? 60),
         (int)($overrides['slots'] ?? 8),
         (int)($overrides['handoff_runtime'] ?? 2700),
         (int)($overrides['dwell'] ?? 300),
-        (float)($overrides['timeout'] ?? 10.0),
         $overrides['pin'] ?? null,
     );
 }
@@ -88,17 +88,38 @@ $stateDir = tmp_dir();
 $cfg = Config::fromArray([
     'state_dir' => $stateDir,
     'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
+    'request_timeout_seconds' => 20.0,
     'pin' => 'a1',
 ]);
 check('fromArray builds the config', $cfg->paths[0]->id === 'a1');
 check('preferredPath honours the pin', $cfg->preferredPath()->id === 'a1');
 check('label never carries the credential', !str_contains($cfg->paths[0]->label(), 'p'));
 try {
-    new Config([], $stateDir, $stateDir . '/x.sock');
+    new Config([], $stateDir, $stateDir . '/x.sock', 10.0);
     check('empty paths rejected', false);
 } catch (\InvalidArgumentException) {
     check('empty paths rejected', true);
 }
+$baseline = Config::fromArray([
+    'state_dir' => $stateDir,
+    'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
+]);
+check('a config without a budget gets the documented baseline',
+    $baseline->requestTimeoutSeconds === Config::DEFAULT_REQUEST_TIMEOUT_S,
+    (string)$baseline->requestTimeoutSeconds);
+check('the baseline is 60 s', Config::DEFAULT_REQUEST_TIMEOUT_S === 60.0);
+$explicit = Config::fromArray([
+    'state_dir' => $stateDir,
+    'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
+    'request_timeout_seconds' => 12.5,
+]);
+check('an explicit budget wins over the baseline', $explicit->requestTimeoutSeconds === 12.5);
+$ctor = new ReflectionMethod(\NordSingleEgress\CurlTransport::class, '__construct');
+$defaults = array_map(
+    static fn (\ReflectionParameter $p): bool => $p->isDefaultValueAvailable(),
+    $ctor->getParameters(),
+);
+check('the transport carries a connect/read baseline', $defaults[0] === true && $defaults[1] === true);
 
 echo "login gate\n";
 // A fake clock and sleep: acquire three slots at limit 1 / window 60.
@@ -263,6 +284,10 @@ for ($i = 0; $i < 100; $i++) {
     usleep(20_000);
 }
 check('server bound its socket', $ready, $socketPath);
+check('a live server is detected (cron must not unlink it)',
+    Server::isServed($socketPath), $socketPath);
+check('a path with no server reads as not served',
+    !Server::isServed($socketPath . '.nope'), 'stale path');
 
 if ($ready) {
     $client = new Client($socketPath, 5.0);

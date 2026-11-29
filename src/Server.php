@@ -24,12 +24,42 @@ final class Server
     ) {
     }
 
-    /** Bind the socket (removing a stale one first) and start serving. */
-    public function serve(): void
+    /**
+     * True when a server already answers on this socket.
+     *
+     * Shared hosting has no supervisor: the usual pattern is a cron entry that
+     * launches the server and must NOT unlink the live socket of an already
+     * running instance. Callers check this first and exit quietly.
+     */
+    public static function isServed(string $socketPath, float $timeoutSeconds = 0.5): bool
     {
+        if (!file_exists($socketPath)) {
+            return false;
+        }
+        $probe = @stream_socket_client('unix://' . $socketPath, $errno, $errstr, $timeoutSeconds);
+        if ($probe === false) {
+            return false;
+        }
+        @fclose($probe);
+        return true;
+    }
+
+    /**
+     * Bind the socket and start serving.
+     *
+     * @param int $runtimeSeconds stop after this many seconds (0 = forever).
+     *        On shared hosting a cron entry runs the server with a short
+     *        runtime so the host's process cap can never kill it mid-request.
+     */
+    public function serve(int $runtimeSeconds = 0): void
+    {
+        $deadline = $runtimeSeconds > 0 ? microtime(true) + $runtimeSeconds : null;
         $this->bind();
         $this->running = true;
         while ($this->running) {
+            if ($deadline !== null && microtime(true) >= $deadline) {
+                break;
+            }
             $client = @stream_socket_accept($this->socket, 5.0);
             if ($client === false) {
                 continue;

@@ -92,10 +92,20 @@ try {
     $asJson = isset($options['json']);
 
     if ($command === 'serve') {
+        // Shared-hosting safe: a cron relaunch must not unlink a live socket.
+        if (Server::isServed($config->socketPath)) {
+            fwrite(STDERR, "nord-egress: already served on {$config->socketPath}\n");
+            exit(0);
+        }
+        $runtime = (int)($options['runtime'] ?? 0);
         $manager = new Manager($config, new LoginGate($config->stateDir, $config->loginLimit, $config->loginWindowSeconds));
         $server = new Server($manager, $config);
-        fwrite(STDERR, "nord-egress: serving on {$config->socketPath}\n");
-        $server->serve();
+        fwrite(STDERR, sprintf(
+            "nord-egress: serving on %s%s\n",
+            $config->socketPath,
+            $runtime > 0 ? " (runtime {$runtime}s)" : '',
+        ));
+        $server->serve($runtime);
         exit(0);
     }
 

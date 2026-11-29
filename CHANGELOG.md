@@ -4,6 +4,24 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- **Shared-hosting operation.** `serve` refuses to start when a live server
+  already answers on the socket, so a cron entry can supervise it without
+  unlinking a working socket; `--runtime=NN` bounds a run below the host's
+  process cap. No `pcntl`/`posix`/sockets extension is required.
+- README: "Runs on shared hosting" (cron pattern, one process, state in the app
+  directory) and "What this library deliberately does not decide".
+
+### Changed
+
+- **Defaults are documented baselines, not policy.** `Config` exposes
+  `DEFAULT_REQUEST_TIMEOUT_S` (60 s) and `CurlTransport` keeps 15 s connect and
+  60 s read baselines, all overridable per config, request or transport. A
+  project changes its own configuration to change a budget, never this library.
+
 ## [0.1.0] - 2026-11-29
 
 First release. The API is young: treat the public surface as unstable until

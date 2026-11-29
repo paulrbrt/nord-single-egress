@@ -12,17 +12,26 @@ namespace NordSingleEgress;
  */
 final class Config
 {
+    /** Baseline read budget, measured on a warm tunnel (seconds).
+     *
+     * A baseline, not a policy: it is what a new caller gets when it has no
+     * opinion yet, and every caller can override it — per config, per request,
+     * or per transport. A project that needs a different budget changes its own
+     * configuration, never this file.
+     */
+    public const DEFAULT_REQUEST_TIMEOUT_S = 60.0;
+
     /** @param list<ExitPath> $paths */
     public function __construct(
         public readonly array $paths,
         public readonly string $stateDir,
         public readonly string $socketPath,
+        public readonly float $requestTimeoutSeconds = self::DEFAULT_REQUEST_TIMEOUT_S,
         public readonly int $loginLimit = 1,
         public readonly int $loginWindowSeconds = 60,
         public readonly int $slots = 8,
         public readonly int $handoffRuntimeSeconds = 2700,
         public readonly int $rotationDwellSeconds = 300,
-        public readonly float $requestTimeoutSeconds = 60.0,
         public readonly ?string $pin = null,
     ) {
         if ($paths === []) {
@@ -70,12 +79,12 @@ final class Config
             $paths,
             $stateDir,
             $socket,
+            (float)($raw['request_timeout_seconds'] ?? self::DEFAULT_REQUEST_TIMEOUT_S),
             (int)($raw['login_limit'] ?? 1),
             (int)($raw['login_window_seconds'] ?? 60),
             (int)($raw['slots'] ?? 8),
             (int)($raw['handoff_runtime_seconds'] ?? 2700),
             (int)($raw['rotation_dwell_seconds'] ?? 300),
-            (float)($raw['request_timeout_seconds'] ?? 60.0),
             isset($raw['pin']) ? (string)$raw['pin'] : null,
         );
     }

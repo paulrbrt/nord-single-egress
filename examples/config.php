@@ -51,7 +51,9 @@ return [
     // Never move the exit more often than this.
     'rotation_dwell_seconds' => 300,
 
-    // Per-request read budget.
+    // REQUIRED. The read budget is your decision, not the library's: there is
+    // no default, and a request that arrives without one is refused. Raising
+    // or lowering it is a one-line change here, never an edit to the library.
     'request_timeout_seconds' => 60.0,
 
     // Which exit the first tunnel lands on.

@@ -87,6 +87,9 @@ final class CurlTransport implements Transport
         if (!$this->handle instanceof \CurlHandle) {
             throw new TransportException('transport is not open');
         }
+        // No budget passed means "the baseline", not "no limit": a silent
+        // unlimited read is the one default a transport must never have.
+        $timeoutSeconds ??= $this->defaultTimeoutSeconds;
 
         $handle = $this->handle;
         $responseHeaders = [];
@@ -97,7 +100,7 @@ final class CurlTransport implements Transport
             CURLOPT_URL => $url,
             CURLOPT_CUSTOMREQUEST => strtoupper($method),
             CURLOPT_HTTPHEADER => $this->formatHeaders($headers),
-            CURLOPT_TIMEOUT_MS => (int)round(($timeoutSeconds ?? $this->defaultTimeoutSeconds) * 1000),
+            CURLOPT_TIMEOUT_MS => (int)round($timeoutSeconds * 1000),
             CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$buffer): int {
                 $buffer .= $chunk;
                 return strlen($chunk);
