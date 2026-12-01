@@ -32,6 +32,8 @@ final class Manager
 
     private int $rotations = 0;
 
+    private int $rotationCursor = 0;
+
     private ?float $lastRotationAt = null;
 
     /** @var \Closure(): Transport */
@@ -136,10 +138,17 @@ final class Manager
         }
         // Spread origins across the map rather than pinning every one to the
         // preferred exit; the pin only decides where the FIRST one lands.
-        $index = count($this->tunnels) % count($paths);
+        $count = count($paths);
+        // The rotation cursor advances on every rotate(), so a rotation really
+        // moves the exit even when the map has one pinned path: without it the
+        // emptied warm set fell straight back to preferredPath() and rotate()
+        // changed nothing. It also spreads origins round-robin instead of by
+        // warm-tunnel count, which could hand an in-use exit to a second origin.
+        $index = ($this->rotationCursor + count($this->tunnels)) % $count;
         if ($this->tunnels === []) {
             $preferred = $this->config->preferredPath();
-            $index = (int)array_search($preferred, $paths, true);
+            $index = ((int)array_search($preferred, $paths, true)
+                + $this->rotationCursor) % $count;
         }
         return $paths[$index];
     }
@@ -183,6 +192,7 @@ final class Manager
         foreach (array_keys($this->tunnels) as $origin) {
             $this->dropTunnel($origin);
         }
+        $this->rotationCursor++;
         $this->rotations++;
         $this->lastRotationAt = $now;
         return true;
