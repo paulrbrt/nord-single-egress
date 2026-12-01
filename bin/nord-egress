@@ -23,6 +23,7 @@ spl_autoload_register(static function (string $class) use ($root): void {
     }
 });
 
+use NordSingleEgress\AlreadyServed;
 use NordSingleEgress\Client;
 use NordSingleEgress\Config;
 use NordSingleEgress\LoginGate;
@@ -93,6 +94,8 @@ try {
 
     if ($command === 'serve') {
         // Shared-hosting safe: a cron relaunch must not unlink a live socket.
+        // This check is the fast path; serve() also takes a lock across
+        // check-and-bind, so two launches in the same second cannot both win.
         if (Server::isServed($config->socketPath)) {
             fwrite(STDERR, "nord-egress: already served on {$config->socketPath}\n");
             exit(0);
@@ -156,6 +159,10 @@ try {
 
     fwrite(STDERR, "nord-egress: unknown command {$command}\n");
     usage(2);
+} catch (AlreadyServed $e) {
+    // Another launch won the socket: a cron relaunch exits quietly.
+    fwrite(STDERR, 'nord-egress: ' . $e->getMessage() . "\n");
+    exit(0);
 } catch (\Throwable $e) {
     fwrite(STDERR, 'nord-egress: ' . $e->getMessage() . "\n");
     exit(1);

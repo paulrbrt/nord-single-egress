@@ -25,6 +25,9 @@ namespace NordSingleEgress;
  */
 final class LoginGate
 {
+    /** How long a lock wait may last when the caller has no wait budget. */
+    public const LOCK_WAIT_SECONDS = 5.0;
+
     /** @var \Closure(): float */
     private \Closure $now;
 
@@ -70,7 +73,7 @@ final class LoginGate
     {
         $started = ($this->now)();
         $deadline = $started + $this->waitSeconds;
-        $lock = $this->lock($key);
+        $lock = $this->lock($key, $deadline);
 
         try {
             while (true) {
@@ -98,7 +101,7 @@ final class LoginGate
                 // while this one waits for its turn.
                 flock($lock, LOCK_UN);
                 ($this->sleep)(max(0.05, $wait));
-                flock($lock, LOCK_EX);
+                $this->waitForLock($lock, $key, $deadline);
             }
         } finally {
             $this->unlock($lock);
@@ -108,7 +111,7 @@ final class LoginGate
     /** Seconds until the next slot frees up (0.0 when one is free now). */
     public function remaining(string $key = 'default'): float
     {
-        $lock = $this->lock($key);
+        $lock = $this->lock($key, ($this->now)() + self::LOCK_WAIT_SECONDS);
         try {
             $now = ($this->now)();
             $stamps = $this->recentStamps($key, $now);
@@ -153,8 +156,13 @@ final class LoginGate
         }
     }
 
-    /** @return resource */
-    private function lock(string $key)
+    /**
+     * Take the gate's lock, waiting no later than $deadline.
+     *
+     * @return resource
+     * @throws GateBusy when the lock is still held at the deadline
+     */
+    private function lock(string $key, float $deadline)
     {
         $this->ensureDir();
         $path = $this->lockPath($key);
@@ -162,11 +170,35 @@ final class LoginGate
         if ($fp === false) {
             throw new \RuntimeException("login gate {$key}: cannot open {$path}");
         }
-        if (!@flock($fp, LOCK_EX)) {
-            fclose($fp);
-            throw new \RuntimeException("login gate {$key}: cannot lock {$path}");
+        try {
+            $this->waitForLock($fp, $key, $deadline);
+        } catch (\Throwable $e) {
+            @fclose($fp);
+            throw $e;
         }
         return $fp;
+    }
+
+    /**
+     * Wait for LOCK_EX without waiting forever.
+     *
+     * A holder that dies releases the lock, but a holder that hangs (a stuck
+     * request, a suspended process) would otherwise block every other worker
+     * with no way out. Contention is bounded by the caller's deadline and
+     * reported as GateBusy, which callers already handle.
+     *
+     * @param resource $fp
+     * @throws GateBusy
+     */
+    private function waitForLock($fp, string $key, float $deadline): void
+    {
+        while (!@flock($fp, LOCK_EX | LOCK_NB)) {
+            $now = ($this->now)();
+            if ($now >= $deadline) {
+                throw new GateBusy("login gate {$key}: lock still held at the wait deadline");
+            }
+            ($this->sleep)(min(0.05, max(0.01, $deadline - $now)));
+        }
     }
 
     /** @param resource $fp */

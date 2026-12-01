@@ -28,12 +28,17 @@ spl_autoload_register(static function (string $class) use ($root): void {
     }
 });
 
+use NordSingleEgress\AlreadyServed;
 use NordSingleEgress\Client;
 use NordSingleEgress\Config;
+use NordSingleEgress\ConnectionLost;
+use NordSingleEgress\CurlTransport;
+use NordSingleEgress\EgressException;
 use NordSingleEgress\ExitPath;
 use NordSingleEgress\GateBusy;
 use NordSingleEgress\LoginGate;
 use NordSingleEgress\Manager;
+use NordSingleEgress\Protocol;
 use NordSingleEgress\Response;
 use NordSingleEgress\Server;
 use NordSingleEgress\Tests\FakeTransport;
@@ -52,6 +57,19 @@ function check(string $label, bool $ok, string $detail = ''): void
     }
     $failed++;
     echo "  FAIL {$label}" . ($detail !== '' ? "  ({$detail})" : '') . "\n";
+}
+
+/** @return array<string, mixed>|null */
+function decode_reply(string|false $line): ?array
+{
+    if ($line === false) {
+        return null;
+    }
+    try {
+        return Protocol::decodeReply($line);
+    } catch (\Throwable) {
+        return null;
+    }
 }
 
 function tmp_dir(): string
@@ -166,6 +184,56 @@ try {
 }
 check('gate refuses inside the wait budget', $busyBlocked);
 
+echo "login gate: contended lock across processes\n";
+// A lock held by a stuck process must not block every worker forever: the wait
+// is bounded and reported as GateBusy, the error callers already handle. The
+// holder is a child process that releases the lock after a second, so the old
+// unbounded behaviour waits and succeeds (a failed check) instead of hanging.
+if (!function_exists('pcntl_fork')) {
+    echo "  skip: pcntl is not available, so the cross-process lock check is skipped\n";
+} else {
+    $lockDir = tmp_dir();
+    $lockFile = $lockDir . '/login-gate-contended.lock';
+    $marker = $lockDir . '/held';
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        $fp = @fopen($lockFile, 'c');
+        if ($fp !== false && @flock($fp, LOCK_EX)) {
+            touch($marker);
+            usleep(1_000_000);
+        }
+        exit(0);
+    }
+    if ($pid === -1) {
+        echo "  skip: fork failed\n";
+    } else {
+        for ($i = 0; $i < 200 && !file_exists($marker); $i++) {
+            usleep(5_000);
+        }
+        $lockClock = 3_000.0;
+        $contended = new LoginGate(
+            $lockDir,
+            limit: 1,
+            windowSeconds: 60,
+            waitSeconds: 1,
+            now: static function () use (&$lockClock): float {
+                return $lockClock;
+            },
+            sleep: static function (float $s) use (&$lockClock): void {
+                $lockClock += $s;
+            },
+        );
+        $bounded = false;
+        try {
+            $contended->acquire('contended');
+        } catch (GateBusy) {
+            $bounded = true;
+        }
+        check('a lock held by another process is reported as GateBusy at the deadline', $bounded);
+        @pcntl_waitpid($pid, $status);
+    }
+}
+
 echo "manager: reuse, slots, rotation, handoff\n";
 $stateDir = tmp_dir();
 $transports = [];
@@ -212,6 +280,61 @@ $handoff = $manager->handoff();
 check('handoff reports the warm origins', $handoff->warmCount() === 2);
 check('handoff budgets one window per origin', $handoff->warmupSeconds() === 120);
 check('handoff closes the tunnels', $manager->warmOrigins() === []);
+
+echo "manager: rotation moves the exit\n";
+$stateDir = tmp_dir();
+$exits = [];
+$manager = new Manager(
+    config([path('a1'), path('a2')], $stateDir, ['dwell' => 0, 'pin' => 'a1']),
+    new LoginGate($stateDir, 10, 60),
+    static function () use (&$exits): FakeTransport {
+        $t = new FakeTransport();
+        $exits[] = $t;
+        return $t;
+    },
+);
+$manager->request('origin-a', 'GET', 'https://example.test/before');
+check('the first tunnel rides the pinned path', end($exits)->exit?->id === 'a1');
+check('rotate reports the move', $manager->rotate('regression') === true);
+$manager->request('origin-a', 'GET', 'https://example.test/after');
+check('after rotate the next exit differs from the pinned path', end($exits)->exit?->id === 'a2');
+
+echo "manager: one credential, one login window\n";
+$stateDir = tmp_dir();
+$gateClock = 1_000.0;
+$credentialGate = new LoginGate(
+    $stateDir,
+    limit: 1,
+    windowSeconds: 60,
+    waitSeconds: 600,
+    now: static function () use (&$gateClock): float {
+        return $gateClock;
+    },
+    sleep: static function (float $s) use (&$gateClock): void {
+        $gateClock += $s;
+    },
+);
+$manager = new Manager(
+    config([path('a1'), path('a2')], $stateDir, ['slots' => 8]),
+    $credentialGate,
+    static fn (): FakeTransport => new FakeTransport(),
+);
+$manager->request('origin-a', 'GET', 'https://example.test/1');
+check('the first origin spends the credential window',
+    $manager->stats()['gate_wait_s'] === 60.0,
+    (string)$manager->stats()['gate_wait_s']);
+$beforeSecond = $gateClock;
+$manager->request('origin-b', 'GET', 'https://example.test/2');
+check('a second origin waits on the same credential window',
+    abs(($gateClock - $beforeSecond) - 60.0) < 0.01,
+    (string)($gateClock - $beforeSecond));
+$gateConfig = config([path('a1')], tmp_dir());
+check('the gate is metered per credential by default', $gateConfig->loginGateKey === 'credential');
+check('the gate key is configurable', Config::fromArray([
+    'state_dir' => tmp_dir(),
+    'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080]],
+    'login_gate_key' => 'tenant-1',
+])->loginGateKey === 'tenant-1');
 
 echo "manager: transport failure\n";
 $stateDir = tmp_dir();
@@ -260,51 +383,314 @@ try {
 }
 check('exhausted attempts surface the transport error', $death);
 
-echo "server and client over a unix socket\n";
+echo "manager: exit pressure and cooldown\n";
 $stateDir = tmp_dir();
-$cfg = config([path('a1')], $stateDir, ['slots' => 2]);
-$socketPath = $cfg->socketPath;
-$pid = pcntl_fork();
-if ($pid === 0) {
-    // Child: serve one process with a fake transport, exit when the parent
-    // closes the socket file (the parent unlinks it in cleanup).
-    $manager = new Manager($cfg, new LoginGate($stateDir, 10, 60), static fn (): FakeTransport => new FakeTransport());
-    $server = new Server($manager, $cfg);
-    $server->serve();
-    exit(0);
-}
+$pressureClock = 5_000.0;
+$pressureTransports = [];
+$manager = new Manager(
+    config([path('a1'), path('a2')], $stateDir, ['dwell' => 30, 'pin' => 'a1']),
+    new LoginGate($stateDir, 10, 60),
+    static function () use (&$pressureTransports): FakeTransport {
+        $t = new FakeTransport();
+        $pressureTransports[] = $t;
+        return $t;
+    },
+    static function () use (&$pressureClock): float {
+        return $pressureClock;
+    },
+);
+$manager->request('o1', 'GET', 'https://example.test/1');
+check('the first tunnel rides the pin', end($pressureTransports)->exit?->id === 'a1');
+check('a pressure report moves the exit', $manager->reportPressure('o1') === true);
+$stats = $manager->stats();
+check('pressure is recorded per exit', ($stats['pressure']['a1']['pressure'] ?? 0) === 1);
+check('the pressured exit cools for the dwell',
+    ($stats['pressure']['a1']['cooling_until'] ?? null) === 5_030.0,
+    var_export($stats['pressure']['a1']['cooling_until'] ?? null, true));
+check('the remaining cooldown is exposed', ($stats['pressure']['a1']['cooling_s'] ?? null) === 30.0);
 
-// Parent: wait for the socket, then talk to it.
-$ready = false;
-for ($i = 0; $i < 100; $i++) {
-    if (file_exists($socketPath)) {
-        $ready = true;
-        break;
+$manager->request('o2', 'GET', 'https://example.test/2');
+check('a cooling exit is skipped by the next tunnel', end($pressureTransports)->exit?->id === 'a2');
+check('a second report inside the dwell does not rotate', $manager->reportPressure('o2') === false);
+$stats = $manager->stats();
+check('a refused report still cools its exit', ($stats['pressure']['a2']['pressure'] ?? 0) === 1);
+check('a report with no warm origin is ignored', $manager->reportPressure('nobody') === false);
+
+$pressureClock = 5_031.0;
+$manager->request('o3', 'GET', 'https://example.test/3');
+check('an expired cooldown is usable again', end($pressureTransports)->exit?->id === 'a1');
+check('a fresh report rotates again', $manager->reportPressure('o3') === true);
+$manager->request('o4', 'GET', 'https://example.test/4');
+check('a cooling exit is skipped even when the cursor points at it',
+    end($pressureTransports)->exit?->id === 'a2');
+
+echo "protocol: long lines\n";
+$longStream = fopen('php://temp', 'r+');
+fwrite($longStream, str_repeat('x', 100_000) . "\n");
+rewind($longStream);
+$longLine = Protocol::readLine($longStream);
+check('a long line is read whole, not truncated',
+    strlen($longLine) === 100_001 && str_ends_with($longLine, "\n"),
+    (string)strlen($longLine));
+fclose($longStream);
+
+$overStream = fopen('php://temp', 'r+');
+fwrite($overStream, str_repeat('x', Protocol::MAX_LINE_BYTES + 1));
+rewind($overStream);
+$overMessage = '';
+try {
+    Protocol::readLine($overStream);
+} catch (EgressException $e) {
+    $overMessage = $e->getMessage();
+}
+check('an oversized line is a named error, not a silent cut',
+    str_contains($overMessage, 'exceeds'), $overMessage);
+fclose($overStream);
+
+$halfStream = fopen('php://temp', 'r+');
+fwrite($halfStream, '{"id":"half"');
+rewind($halfStream);
+$halfLost = false;
+try {
+    Protocol::readLine($halfStream);
+} catch (ConnectionLost) {
+    $halfLost = true;
+}
+check('a stream that ends mid-line is ConnectionLost', $halfLost);
+fclose($halfStream);
+
+echo "curl transport: scheme, body, pinning\n";
+$proxyType = null;
+try {
+    $proxyType = new ReflectionMethod(CurlTransport::class, 'proxyType');
+    $proxyType->setAccessible(true);
+} catch (ReflectionException) {
+    // Missing mapping method: the checks below fail instead of aborting.
+}
+check('socks5h keeps DNS at the exit',
+    $proxyType !== null && $proxyType->invoke(null, 'socks5h') === CURLPROXY_SOCKS5_HOSTNAME);
+check('socks5 resolves locally',
+    $proxyType !== null && $proxyType->invoke(null, 'socks5') === CURLPROXY_SOCKS5);
+check('http stays an HTTP proxy',
+    $proxyType !== null && $proxyType->invoke(null, 'http') === CURLPROXY_HTTP);
+
+/**
+ * One request through a local listener that never answers: curl times out,
+ * but the request bytes are already in the kernel buffer, so the test can
+ * read exactly what would have gone on the wire. Offline, no fork.
+ *
+ * @param resource $listener
+ */
+function captured_request($listener, CurlTransport $transport, string $method, string $url, ?string $body): string
+{
+    try {
+        $transport->request($method, $url, [], $body, 0.3);
+    } catch (TransportException) {
+        // expected: nothing answers the request
     }
-    usleep(20_000);
-}
-check('server bound its socket', $ready, $socketPath);
-check('a live server is detected (cron must not unlink it)',
-    Server::isServed($socketPath), $socketPath);
-check('a path with no server reads as not served',
-    !Server::isServed($socketPath . '.nope'), 'stale path');
-
-if ($ready) {
-    $client = new Client($socketPath, 5.0);
-    $response = $client->request('origin-a', 'POST', 'https://example.test/api', ['X-Test' => 'yes'], '{"hello":1}');
-    check('client gets a response through the server', $response->status === 200);
-    check('client receives the body', str_starts_with($response->body, '{"n":'));
-    $stats = $client->stats();
-    check('stats travel over the socket', $stats['warm_count'] === 1);
-    $handoff = $client->handoff();
-    check('handoff travels over the socket', $handoff['warm_origins'] === 1);
+    $conn = @stream_socket_accept($listener, 1.0);
+    if ($conn === false) {
+        return '';
+    }
+    stream_set_timeout($conn, 0, 300_000);
+    $raw = '';
+    while (($chunk = fread($conn, 8192)) !== false && $chunk !== '') {
+        $raw .= $chunk;
+    }
+    fclose($conn);
+    return $raw;
 }
 
-@unlink($socketPath);
-if (function_exists('posix_kill')) {
-    @posix_kill($pid, SIGTERM);
+$listener = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+$listenerName = $listener !== false ? stream_socket_get_name($listener, false) : '';
+[$listenerHost, $listenerPort] = explode(':', (string)$listenerName);
+$transport = new CurlTransport(1.0, 1.0);
+$transport->open(new ExitPath('local', 'test', '127.0.0.1', (int)$listenerPort, 'user', 'pass', 'http'));
+
+$first = captured_request($listener, $transport, 'POST', 'http://origin.test/first', 'stale-body');
+check('the first request carries its body', str_contains($first, 'stale-body'), $first);
+$second = captured_request($listener, $transport, 'GET', 'http://origin.test/second', null);
+check('a later GET does not carry the old body', !str_contains($second, 'stale-body'), $second);
+check('a body-less request sends no Content-Length', stripos($second, 'Content-Length') === false, $second);
+
+// Pin a hostname that cannot resolve to the verified address of the listener:
+// the request only arrives if CURLOPT_RESOLVE is applied to the proxy host.
+$transport->open(new ExitPath('pinned', 'test', 'pinned.invalid', (int)$listenerPort, 'user', 'pass', 'http', '127.0.0.1'));
+$pinned = captured_request($listener, $transport, 'GET', 'http://origin.test/pinned', null);
+check('the verified address pins the exit host',
+    str_contains($pinned, 'GET http://origin.test/pinned'), $pinned);
+$transport->close();
+fclose($listener);
+
+
+echo "server: one owner per socket\n";
+$stateDir = tmp_dir();
+$cfg = config([path('a1')], $stateDir);
+$manager = new Manager($cfg, new LoginGate($stateDir, 10, 60), static fn (): FakeTransport => new FakeTransport());
+$owner = new Server($manager, $cfg);
+$owner->bind();
+$second = new Server($manager, $cfg);
+$refused = false;
+try {
+    $second->bind();
+} catch (AlreadyServed) {
+    $refused = true;
 }
-@pcntl_waitpid($pid, $status);
+check('a second bind is refused instead of unlinking the live socket', $refused);
+check('the first server still owns the path after the refused bind', Server::isServed($cfg->socketPath));
+unset($owner, $second);
+$successor = new Server($manager, $cfg);
+$successor->bind();
+check('the socket lock is released with its server', Server::isServed($cfg->socketPath));
+unset($successor);
+
+echo "server and client over a unix socket\n";
+// The suite itself may use pcntl to run a server next to its client, but the
+// library never does (shared hosting forbids it): when the extension is absent
+// these checks are skipped, not fatal.
+if (!function_exists('pcntl_fork')) {
+    echo "  skip: pcntl is not available, so the socket checks are skipped\n";
+} else {
+    $stateDir = tmp_dir();
+    $cfg = config([path('a1')], $stateDir, ['slots' => 2]);
+    $socketPath = $cfg->socketPath;
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        // Child: serve one process with a fake transport, exit when the parent
+        // closes the socket file (the parent unlinks it in cleanup).
+        $manager = new Manager($cfg, new LoginGate($stateDir, 10, 60), static fn (): FakeTransport => new FakeTransport());
+        // A short read timeout so the half-line check below is quick.
+        $server = new Server($manager, $cfg, 0.3);
+        $server->serve();
+        exit(0);
+    }
+    if ($pid === -1) {
+        echo "  skip: fork failed\n";
+    } else {
+        // Parent: wait for the socket, then talk to it.
+        $ready = false;
+        for ($i = 0; $i < 100; $i++) {
+            if (file_exists($socketPath)) {
+                $ready = true;
+                break;
+            }
+            usleep(20_000);
+        }
+        check('server bound its socket', $ready, $socketPath);
+        check('a live server is detected (cron must not unlink it)',
+            Server::isServed($socketPath), $socketPath);
+        check('a path with no server reads as not served',
+            !Server::isServed($socketPath . '.nope'), 'stale path');
+
+        if ($ready) {
+            $client = new Client($socketPath, 5.0);
+            $response = $client->request('origin-a', 'POST', 'https://example.test/api', ['X-Test' => 'yes'], '{"hello":1}');
+            check('client gets a response through the server', $response->status === 200);
+            check('client receives the body', str_starts_with($response->body, '{"n":'));
+            $stats = $client->stats();
+            check('stats travel over the socket', $stats['warm_count'] === 1);
+            $handoff = $client->handoff();
+            check('handoff travels over the socket', $handoff['warm_origins'] === 1);
+
+            // Two workers at once: the client above keeps its socket open for
+            // its whole life, and so does $a below. Neither may lock the other
+            // (or $b) out of the one server process.
+            $a = @stream_socket_client('unix://' . $socketPath, $errno, $errstr, 2.0);
+            $b = @stream_socket_client('unix://' . $socketPath, $errno, $errstr, 2.0);
+            if (is_resource($a) && is_resource($b)) {
+                $idA = Protocol::newId();
+                $idB = Protocol::newId();
+                fwrite($a, Protocol::encodeRequest($idA, 'stats', []));
+                fwrite($b, Protocol::encodeRequest($idB, 'stats', []));
+                stream_set_timeout($b, 2);
+                $replyB = decode_reply(fgets($b));
+                check('a worker that holds its socket does not lock another out',
+                    $replyB !== null && $replyB['id'] === $idB, 'second worker got no reply');
+                stream_set_timeout($a, 2);
+                $replyA = decode_reply(fgets($a));
+                check('the first worker is still served on its open socket',
+                    $replyA !== null && $replyA['id'] === $idA, 'first worker got no reply');
+                fclose($a);
+                fclose($b);
+            } else {
+                check('two workers can hold sockets at once', false, 'could not open raw sockets');
+            }
+
+            // A peer that starts a line and stops must be dropped by the read
+            // timeout, not hold a buffer (or the loop) forever. Last, because
+            // on the old behaviour this is the connection that hangs.
+            $partial = @stream_socket_client('unix://' . $socketPath, $errno, $errstr, 2.0);
+            if (is_resource($partial)) {
+                fwrite($partial, '{"id":"partial"');
+                stream_set_timeout($partial, 3);
+                $data = fread($partial, 1024);
+                check('a half-written line is dropped after the read timeout',
+                    $data === '' && feof($partial), 'the server kept the silent peer');
+                fclose($partial);
+            } else {
+                check('a half-written line is dropped after the read timeout', false, 'could not open a raw socket');
+            }
+        }
+
+        @unlink($socketPath);
+        if (function_exists('posix_kill')) {
+            @posix_kill($pid, SIGTERM);
+        }
+        @pcntl_waitpid($pid, $status);
+    }
+
+    echo "client: reconnect after a dropped connection\n";
+    $retryDir = tmp_dir();
+    $retrySocket = $retryDir . '/egress.sock';
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        // Child: a server that restarts between two calls. The first
+        // connection is accepted and closed with no answer; the second is
+        // answered normally.
+        $srv = @stream_socket_server('unix://' . $retrySocket, $errno, $errstr);
+        if ($srv !== false) {
+            $first = @stream_socket_accept($srv, 5.0);
+            if ($first !== false) {
+                fgets($first);
+                fclose($first);
+            }
+            $second = @stream_socket_accept($srv, 5.0);
+            if ($second !== false) {
+                $line = fgets($second);
+                $request = json_decode((string)$line, true);
+                fwrite($second, json_encode([
+                    'id' => is_array($request) ? ($request['id'] ?? '') : '',
+                    'ok' => true,
+                    'result' => ['status' => 200, 'headers' => [], 'body' => 'after-restart', 'seconds' => 0.0],
+                ], JSON_THROW_ON_ERROR) . "\n");
+                fclose($second);
+            }
+            fclose($srv);
+        }
+        exit(0);
+    }
+    if ($pid === -1) {
+        echo "  skip: fork failed\n";
+    } else {
+        for ($i = 0; $i < 100 && !file_exists($retrySocket); $i++) {
+            usleep(20_000);
+        }
+        $retryBody = '';
+        try {
+            $retryBody = (new Client($retrySocket, 2.0))
+                ->request('origin-a', 'GET', 'https://example.test/retry')
+                ->body;
+        } catch (\Throwable $e) {
+            $retryBody = 'error: ' . $e->getMessage();
+        }
+        check('a dropped connection is retried on a fresh socket', $retryBody === 'after-restart', $retryBody);
+        @unlink($retrySocket);
+        if (function_exists('posix_kill')) {
+            @posix_kill($pid, SIGTERM);
+        }
+        @pcntl_waitpid($pid, $status);
+    }
+}
 
 echo "\n";
 if ($failed === 0) {

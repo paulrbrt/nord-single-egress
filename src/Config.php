@@ -33,9 +33,13 @@ final class Config
         public readonly int $handoffRuntimeSeconds = 2700,
         public readonly int $rotationDwellSeconds = 300,
         public readonly ?string $pin = null,
+        public readonly string $loginGateKey = 'credential',
     ) {
         if ($paths === []) {
             throw new \InvalidArgumentException('at least one exit path is required');
+        }
+        if ($loginGateKey === '') {
+            throw new \InvalidArgumentException('loginGateKey must not be empty');
         }
         if ($loginLimit < 1) {
             throw new \InvalidArgumentException('loginLimit must be >= 1');
@@ -72,6 +76,7 @@ final class Config
                 (string)($row['username'] ?? ''),
                 (string)($row['password'] ?? ''),
                 (string)($row['scheme'] ?? 'http'),
+                isset($row['address']) ? (string)$row['address'] : null,
             );
         }
 
@@ -86,6 +91,7 @@ final class Config
             (int)($raw['handoff_runtime_seconds'] ?? 2700),
             (int)($raw['rotation_dwell_seconds'] ?? 300),
             isset($raw['pin']) ? (string)$raw['pin'] : null,
+            (string)($raw['login_gate_key'] ?? 'credential'),
         );
     }
 

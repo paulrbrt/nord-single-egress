@@ -38,9 +38,9 @@ final class CurlTransport implements Transport
         $this->exit = $exit;
         $this->opened++;
 
-        curl_setopt_array($handle, [
+        $options = [
             CURLOPT_PROXY => $exit->url(),
-            CURLOPT_PROXYTYPE => $exit->scheme === 'socks5' ? CURLPROXY_SOCKS5_HOSTNAME : CURLPROXY_HTTP,
+            CURLOPT_PROXYTYPE => self::proxyType($exit->scheme),
             CURLOPT_PROXYUSERPWD => $exit->username . ':' . $exit->password,
             CURLOPT_RETURNTRANSFER => false,
             CURLOPT_HEADER => false,
@@ -50,7 +50,31 @@ final class CurlTransport implements Transport
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_2TLS,
             // The credential is in the proxy URL; never echo it back.
             CURLOPT_VERBOSE => false,
-        ]);
+        ];
+
+        // Pin the exit address the caller verified: the hostname stays for SNI
+        // and certificate checks, the resolver override decides where it
+        // connects. Nothing is resolved here; no address, no override.
+        if ($exit->address !== null) {
+            $options[CURLOPT_RESOLVE] = [$exit->host . ':' . $exit->port . ':' . $exit->address];
+        }
+
+        curl_setopt_array($handle, $options);
+    }
+
+    /**
+     * The libcurl proxy type for an exit scheme.
+     *
+     * `socks5h` is the one that resolves at the proxy; plain `socks5` resolves
+     * locally, and both are SOCKS5, never HTTP.
+     */
+    private static function proxyType(string $scheme): int
+    {
+        return match (strtolower($scheme)) {
+            'socks5h' => CURLPROXY_SOCKS5_HOSTNAME,
+            'socks5' => CURLPROXY_SOCKS5,
+            default => CURLPROXY_HTTP,
+        };
     }
 
     public function close(): void
@@ -118,8 +142,13 @@ final class CurlTransport implements Transport
             },
         ]);
 
-        if ($body !== null) {
-            curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
+        // The handle is reused, and curl keeps the previous request's body
+        // until it is told otherwise: a GET after a POST would carry the old
+        // payload. Set the option on every request, null meaning "no body",
+        // and leave POST mode so no empty Content-Length header is sent either.
+        curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
+        if ($body === null) {
+            curl_setopt($handle, CURLOPT_POST, false);
         }
 
         $buffer = '';

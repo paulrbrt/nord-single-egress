@@ -77,6 +77,19 @@ final class Client
     }
 
     /**
+     * Tell the process that an exit answered nothing.
+     *
+     * The library never inspects the answer itself: the caller decides what an
+     * empty answer means and says so here. `kind` is the caller's own label.
+     *
+     * @return array<string, mixed> the rotation verdict and fresh stats
+     */
+    public function reportPressure(string $origin, string $kind = 'empty'): array
+    {
+        return $this->call('pressure', ['origin' => $origin, 'kind' => $kind]);
+    }
+
+    /**
      * @param array<string, mixed> $args
      * @return array<string, mixed>
      * @throws EgressException
@@ -86,12 +99,15 @@ final class Client
         // A reused socket can be closed by the peer between calls (a server
         // restart or a handoff). Retry once on a fresh connection: that costs
         // nothing at the gate, because this client opens no tunnel itself.
+        // Retry what a fresh socket can fix (write failed, peer closed, no
+        // usable reply) and hand back everything else: a server-reported error
+        // is the answer, not a connection problem.
         for ($attempt = 1; ; $attempt++) {
             try {
                 return $this->callOnce($op, $args);
-            } catch (EgressException $e) {
+            } catch (ConnectionLost $e) {
                 $this->close();
-                if ($attempt >= 2 || !str_contains($e->getMessage(), 'write failed')) {
+                if ($attempt >= 2) {
                     throw $e;
                 }
             }
@@ -109,17 +125,18 @@ final class Client
         $line = Protocol::encodeRequest($id, $op, $args);
         if (@fwrite($socket, $line) === false) {
             $this->close();
-            throw new EgressException("egress: write failed on {$this->socketPath}");
+            throw new ConnectionLost("egress: write failed on {$this->socketPath}");
         }
-        $replyLine = fgets($socket, Protocol::MAX_LINE_BYTES);
-        if ($replyLine === false) {
+        $replyLine = Protocol::readLine($socket);
+        try {
+            $reply = Protocol::decodeReply($replyLine);
+        } catch (\JsonException $e) {
             $this->close();
-            throw new EgressException("egress: no reply on {$this->socketPath}");
+            throw new ConnectionLost("egress: malformed reply from {$this->socketPath}: {$e->getMessage()}");
         }
-        $reply = Protocol::decodeReply($replyLine);
         if ($reply['id'] !== $id) {
             $this->close();
-            throw new EgressException('egress: reply id mismatch');
+            throw new ConnectionLost("egress: reply id mismatch on {$this->socketPath}");
         }
         if (!$reply['ok']) {
             $message = $reply['error'] ?? 'unknown egress error';

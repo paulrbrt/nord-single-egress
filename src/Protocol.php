@@ -15,6 +15,44 @@ final class Protocol
 {
     public const MAX_LINE_BYTES = 8_388_608;
 
+    /** Read size for one line chunk; small enough to bound memory per read. */
+    private const READ_CHUNK_BYTES = 65_536;
+
+    /**
+     * Read one newline-terminated line from a stream, however long it is.
+     *
+     * A single bounded `fgets()` silently truncates a line longer than its
+     * limit, and the truncated JSON then fails far from the cause. This reads
+     * until the newline and keeps {@see MAX_LINE_BYTES} as a guard: over it,
+     * the failure is named here instead of surfacing as a malformed reply.
+     *
+     * @param resource $stream
+     * @throws ConnectionLost when the peer closes before a newline
+     * @throws EgressException when the line exceeds the cap
+     */
+    public static function readLine($stream, int $maxBytes = self::MAX_LINE_BYTES): string
+    {
+        $buffer = '';
+        while (true) {
+            $chunk = @fgets($stream, self::READ_CHUNK_BYTES);
+            if ($chunk === false) {
+                throw new ConnectionLost($buffer === ''
+                    ? 'line: the peer closed before a reply'
+                    : 'line: the peer closed mid-line');
+            }
+            $buffer .= $chunk;
+            if (str_ends_with($buffer, "\n")) {
+                return $buffer;
+            }
+            if (strlen($buffer) > $maxBytes) {
+                throw new EgressException(sprintf(
+                    'line: exceeds the %d-byte cap (no newline yet)',
+                    $maxBytes,
+                ));
+            }
+        }
+    }
+
     /** @param array<string, mixed> $args */
     public static function encodeRequest(string $id, string $op, array $args = []): string
     {
