@@ -36,13 +36,25 @@ return [
     // Where the gate state, the socket and the pid live.
     'state_dir' => getenv('EGRESS_STATE_DIR') ?: sys_get_temp_dir() . '/nord-single-egress',
 
-    // One login per window, fleet-wide. This is the whole point of the
-    // library: every caller queues here instead of spending its own login.
-    'login_limit' => 1,
+    // THE TWO LIMITS ARE DIFFERENT; CONFIGURE THE ONE YOUR ACCOUNT HAS.
+    //
+    // Concurrent sessions: the number of tunnels that may be OPEN at once.
+    // This is the real limit on a NordVPN account - 12 simultaneous tunnels
+    // measured on 2026-12-03 (12 opened in under a second; 16 requests
+    // answered 4 refusals; 20 answered 8). 0 disables the gate.
+    'max_concurrent_sessions' => 10,
+    // How long a lease survives if the holder dies without releasing it.
+    'session_lease_seconds' => 900,
+
+    // Login rate: only for a provider that actually rate-limits logins. A
+    // NordVPN account does NOT (a full minute of logins was not throttled), so
+    // set 0 there: a rate gate on such an account spends the budget on healthy
+    // churn and refuses logins the account would have allowed.
+    'login_limit' => 0,
     'login_window_seconds' => 60,
 
-    // How many warm tunnels this process may hold at once. More tunnels means
-    // more logins to warm after a handoff.
+    // How many warm tunnels this process may hold at once. Keep it at or below
+    // max_concurrent_sessions, and leave 1-2 sessions spare for a rotation.
     'slots' => 8,
 
     // Move the egress to a fresh process before the host kills this one.

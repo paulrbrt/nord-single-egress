@@ -36,6 +36,13 @@ final class Protocol
         while (true) {
             $chunk = @fgets($stream, self::READ_CHUNK_BYTES);
             if ($chunk === false) {
+                // A read timeout is not a closed peer: it is a wedged server or
+                // a slow tunnel. Both are ConnectionLost from the caller's
+                // point of view, and neither may hang the process.
+                $meta = @stream_get_meta_data($stream);
+                if (is_array($meta) && !empty($meta['timed_out'])) {
+                    throw new ConnectionLost('line: read timed out waiting for the egress reply');
+                }
                 throw new ConnectionLost($buffer === ''
                     ? 'line: the peer closed before a reply'
                     : 'line: the peer closed mid-line');

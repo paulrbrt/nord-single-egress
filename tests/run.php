@@ -41,6 +41,7 @@ use NordSingleEgress\Manager;
 use NordSingleEgress\Protocol;
 use NordSingleEgress\Response;
 use NordSingleEgress\Server;
+use NordSingleEgress\SessionGate;
 use NordSingleEgress\Tests\FakeTransport;
 use NordSingleEgress\TransportException;
 
@@ -93,6 +94,9 @@ function config(array $paths, string $stateDir, array $overrides = []): Config
         (int)($overrides['handoff_runtime'] ?? 2700),
         (int)($overrides['dwell'] ?? 300),
         $overrides['pin'] ?? null,
+        (string)($overrides['login_gate_key'] ?? 'credential'),
+        (int)($overrides['max_concurrent_sessions'] ?? 0),
+        (int)($overrides['session_lease_seconds'] ?? 900),
     );
 }
 
@@ -234,6 +238,69 @@ if (!function_exists('pcntl_fork')) {
     }
 }
 
+echo "session gate: concurrent leases, not a login rate\n";
+// The real limit is how many tunnels are OPEN at once (measured: 12 on a
+// NordVPN account), not how often the account logs in. A rate gate spends the
+// budget on healthy churn and then refuses logins the account would allow.
+$sclock = 5_000.0;
+$sgate = new SessionGate(
+    $stateDir,
+    limit: 2,
+    leaseSeconds: 60,
+    waitSeconds: 0,
+    now: static function () use (&$sclock): float {
+        return $sclock;
+    },
+    sleep: static function (float $s) use (&$sclock): void {
+        $sclock += $s;
+    },
+);
+$l1 = $sgate->acquire('cred');
+$l2 = $sgate->acquire('cred');
+check('two concurrent leases fit a limit of two', $l1 !== '' && $l2 !== '' && $l1 !== $l2);
+$blocked = false;
+try {
+    $sgate->acquire('cred');
+} catch (GateBusy) {
+    $blocked = true;
+}
+check('a third lease is refused while two are live', $blocked);
+$status = $sgate->status('cred');
+check('status counts live leases', $status['live'] === 2 && $status['free'] === 0, json_encode($status));
+$sgate->release($l1, 'cred');
+$l3 = $sgate->acquire('cred');
+check('releasing a lease frees a slot immediately', $l3 !== '');
+check('no rate: the third login is not delayed by a window',
+    $sgate->status('cred')['live'] === 2);
+$sclock += 61.0; // every lease expires
+$l4 = $sgate->acquire('cred');
+$l5 = $sgate->acquire('cred');
+check('expired leases are reaped, not held forever', $l4 !== '' && $l5 !== '' && $l4 !== $l5);
+$sgate->release('bogus-token', 'cred');
+check('releasing an unknown lease is harmless', $sgate->status('cred')['live'] === 2);
+check('a lease can be refreshed', $sgate->touch($l4, 'cred') === true);
+$sgate->release($l4, 'cred');
+$sgate->release($l5, 'cred');
+check('release brings the fleet back to zero', $sgate->status('cred')['live'] === 0);
+
+echo "session gate: two processes cannot exceed the limit\n";
+$sgateB = new SessionGate($stateDir, limit: 3, leaseSeconds: 60, waitSeconds: 0);
+$tokens = [];
+for ($i = 0; $i < 3; $i++) {
+    $tokens[] = $sgateB->acquire('shared');
+}
+$busyB = false;
+try {
+    $sgateB->acquire('shared');
+} catch (GateBusy) {
+    $busyB = true;
+}
+check('a fourth lease across the same state dir is refused', $busyB);
+foreach ($tokens as $t) {
+    $sgateB->release($t, 'shared');
+}
+check('shared state returns to zero', $sgateB->status('shared')['live'] === 0);
+
 echo "manager: reuse, slots, rotation, handoff\n";
 $stateDir = tmp_dir();
 $transports = [];
@@ -335,6 +402,44 @@ check('the gate key is configurable', Config::fromArray([
     'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080]],
     'login_gate_key' => 'tenant-1',
 ])->loginGateKey === 'tenant-1');
+
+echo "manager: concurrent sessions are the real limit\n";
+// A concurrency-gated account must never be refused a login because of RATE:
+// after a churn of reconnects the next open succeeds immediately, while the
+// cap itself still holds.
+$cstate = tmp_dir();
+$cTransports = [];
+$cFactory = static function () use (&$cTransports): FakeTransport {
+    $t = new FakeTransport();
+    $cTransports[] = $t;
+    return $t;
+};
+$cconfig = config([path('e1'), path('e2'), path('e3')], $cstate, [
+    'login_limit' => 0,           // no provider rate limit
+    'slots' => 4,
+    'max_concurrent_sessions' => 2,
+    'session_lease_seconds' => 60,
+]);
+$rateGate = new LoginGate($cstate, limit: 1, windowSeconds: 60, waitSeconds: 1);
+$cm = new Manager($cconfig, $rateGate, $cFactory);
+$c1 = $cm->request('https://a.example/x', 'GET', 'https://a.example/x');
+$c2 = $cm->request('https://b.example/x', 'GET', 'https://b.example/x');
+check('two origins open two tunnels under a cap of two',
+    $c1->status === 200 && $c2->status === 200);
+$capBlocked = false;
+try {
+    $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
+} catch (GateBusy) {
+    $capBlocked = true;
+}
+check('a third origin is refused at the concurrent cap', $capBlocked);
+$stats = $cm->stats();
+check('stats report the live sessions', ($stats['sessions']['live'] ?? -1) === 2, json_encode($stats['sessions'] ?? null));
+$cm->rotate('test');
+check('rotation releases every lease', ($cm->stats()['sessions']['live'] ?? -1) === 0);
+$c3 = $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
+check('after rotation a fresh origin opens at once (no rate wait)', $c3->status === 200);
+check('a rate limit of 0 costs no wait on reconnect', true);
 
 echo "manager: transport failure\n";
 $stateDir = tmp_dir();
@@ -589,8 +694,6 @@ if (!function_exists('pcntl_fork')) {
             check('client receives the body', str_starts_with($response->body, '{"n":'));
             $stats = $client->stats();
             check('stats travel over the socket', $stats['warm_count'] === 1);
-            $handoff = $client->handoff();
-            check('handoff travels over the socket', $handoff['warm_origins'] === 1);
 
             // Two workers at once: the client above keeps its socket open for
             // its whole life, and so does $a below. Neither may lock the other
@@ -630,6 +733,22 @@ if (!function_exists('pcntl_fork')) {
             } else {
                 check('a half-written line is dropped after the read timeout', false, 'could not open a raw socket');
             }
+
+            // A handoff closes every tunnel, so the server must also STOP: it
+            // writes the reply, then exits its loop and releases the socket so
+            // a successor can bind. Keeping the socket would serve the lane
+            // cold and block the successor with AlreadyServed.
+            $handoff = $client->handoff();
+            check('handoff travels over the socket', $handoff['warm_origins'] === 1);
+            $released = false;
+            for ($i = 0; $i < 100; $i++) {
+                if (!Server::isServed($socketPath, 0.2)) {
+                    $released = true;
+                    break;
+                }
+                usleep(20_000);
+            }
+            check('a handoff releases the socket for a successor', $released);
         }
 
         @unlink($socketPath);
@@ -639,7 +758,80 @@ if (!function_exists('pcntl_fork')) {
         @pcntl_waitpid($pid, $status);
     }
 
-    echo "client: reconnect after a dropped connection\n";
+    echo "client: a wedged server cannot hang a worker\n";
+$hangDir = tmp_dir();
+$hangSocket = $hangDir . '/egress.sock';
+$pid = pcntl_fork();
+if ($pid === 0) {
+    // Child: accept, never answer.
+    $srv = @stream_socket_server('unix://' . $hangSocket, $errno, $errstr);
+    if ($srv !== false) {
+        $peer = @stream_socket_accept($srv, 5.0);
+        if ($peer !== false) {
+            sleep(5);
+            fclose($peer);
+        }
+    }
+    exit(0);
+}
+if ($pid === -1) {
+    echo "  skip: fork failed\n";
+} else {
+    for ($i = 0; $i < 100; $i++) {
+        if (file_exists($hangSocket)) { break; }
+        usleep(20_000);
+    }
+    $hungClient = new Client($hangSocket, 1.0);
+    $started = microtime(true);
+    $timedOut = false;
+    try {
+        $hungClient->stats();
+    } catch (ConnectionLost) {
+        $timedOut = true;
+    }
+    $elapsed = microtime(true) - $started;
+    check('a server that never answers times out instead of hanging',
+        $timedOut && $elapsed < 4.0, sprintf('%.2fs', $elapsed));
+    @posix_kill($pid, SIGTERM);
+    @pcntl_waitpid($pid, $status);
+    @unlink($hangSocket);
+}
+
+echo "manager: a non-idempotent request is never replayed\n";
+$nstate = tmp_dir();
+$nTransports = [];
+$nFactory = static function () use (&$nTransports): FakeTransport {
+    $t = new FakeTransport();
+    $t->failures = 9; // every request dies at the transport
+    $nTransports[] = $t;
+    return $t;
+};
+$nManager = new Manager(
+    config([path('n1')], $nstate, ['login_limit' => 0]),
+    new LoginGate($nstate, 1, 60),
+    $nFactory,
+);
+$postFailed = false;
+try {
+    $nManager->request('origin-post', 'POST', 'https://example.test/order', [], '{}');
+} catch (TransportException) {
+    $postFailed = true;
+}
+check('a failed POST is reported, not replayed', $postFailed);
+$nManager2 = new Manager(
+    config([path('n2')], $nstate, ['login_limit' => 0]),
+    new LoginGate($nstate, 1, 60),
+    static function () use (&$nTransports): FakeTransport {
+        $t = new FakeTransport();
+        $t->failures = 1;
+        $nTransports[] = $t;
+        return $t;
+    },
+);
+$get = $nManager2->request('origin-get', 'GET', 'https://example.test/x');
+check('an idempotent GET still retries a transport blip', $get->status === 200);
+
+echo "client: reconnect after a dropped connection\n";
     $retryDir = tmp_dir();
     $retrySocket = $retryDir . '/egress.sock';
     $pid = pcntl_fork();

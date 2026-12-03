@@ -100,9 +100,29 @@ try {
             fwrite(STDERR, "nord-egress: already served on {$config->socketPath}\n");
             exit(0);
         }
-        $runtime = (int)($options['runtime'] ?? 0);
-        $manager = new Manager($config, new LoginGate($config->stateDir, $config->loginLimit, $config->loginWindowSeconds));
+        // Recycle just below the host's process cap by default: a host that
+        // SIGKILLs long-running CLIs gives no shutdown handler, so the graceful
+        // handoff must happen first (the config value is the documented budget).
+        $runtime = (int)($options['runtime'] ?? $config->handoffRuntimeSeconds);
+        // A rate gate exists only when the account has a login rate. With
+        // loginLimit 0 the Manager never acquires it; the object is still built
+        // because LoginGate rejects a limit below 1.
+        $manager = new Manager(
+            $config,
+            new LoginGate($config->stateDir, max(1, $config->loginLimit), $config->loginWindowSeconds),
+        );
         $server = new Server($manager, $config);
+        // A host SIGTERM must run the loop's finally block (close tunnels,
+        // release session leases, remove the socket), not kill the process
+        // cold and leave leases and a stale socket behind.
+        if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
+            pcntl_async_signals(true);
+            foreach ([SIGTERM, SIGINT] as $signal) {
+                pcntl_signal($signal, static function () use ($server): void {
+                    $server->stop();
+                });
+            }
+        }
         fwrite(STDERR, sprintf(
             "nord-egress: serving on %s%s\n",
             $config->socketPath,

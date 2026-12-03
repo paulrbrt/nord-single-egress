@@ -12,6 +12,19 @@ namespace NordSingleEgress;
  */
 final class Config
 {
+    /**
+     * THE TWO LIMITS ARE DIFFERENT AND ONLY ONE IS USUALLY REAL.
+     *
+     * `loginLimit`/`loginWindowSeconds` is a LOGIN RATE (per window). Some
+     * providers enforce one; a NordVPN account measured on 2026-12-03 does NOT
+     * (12 simultaneous logins in under a second, no throttle thereafter), so a
+     * rate gate configured for it only spends budget on healthy churn.
+     *
+     * `maxConcurrentSessions` is the CONCURRENT TUNNEL CAP, which is the limit
+     * that account really has (12 measured: 16 requests answered four refusals,
+     * 20 answered eight). 0 disables it. When it is set, a Manager holds a
+     * lease per open tunnel and refuses only at the cap.
+     */
     /** Baseline read budget, measured on a warm tunnel (seconds).
      *
      * A baseline, not a policy: it is what a new caller gets when it has no
@@ -27,13 +40,15 @@ final class Config
         public readonly string $stateDir,
         public readonly string $socketPath,
         public readonly float $requestTimeoutSeconds = self::DEFAULT_REQUEST_TIMEOUT_S,
-        public readonly int $loginLimit = 1,
+        public readonly int $loginLimit = 0,
         public readonly int $loginWindowSeconds = 60,
         public readonly int $slots = 8,
         public readonly int $handoffRuntimeSeconds = 2700,
         public readonly int $rotationDwellSeconds = 300,
         public readonly ?string $pin = null,
         public readonly string $loginGateKey = 'credential',
+        public readonly int $maxConcurrentSessions = 0,
+        public readonly int $sessionLeaseSeconds = 900,
     ) {
         if ($paths === []) {
             throw new \InvalidArgumentException('at least one exit path is required');
@@ -41,14 +56,23 @@ final class Config
         if ($loginGateKey === '') {
             throw new \InvalidArgumentException('loginGateKey must not be empty');
         }
-        if ($loginLimit < 1) {
-            throw new \InvalidArgumentException('loginLimit must be >= 1');
+        // 0 = this provider does not rate-limit logins (measured on NordVPN:
+        // 12 simultaneous logins in under a second, no throttle). The limit
+        // that remains is maxConcurrentSessions.
+        if ($loginLimit < 0) {
+            throw new \InvalidArgumentException('loginLimit must be >= 0 (0 = no rate gate)');
         }
         if ($loginWindowSeconds < 1) {
             throw new \InvalidArgumentException('loginWindowSeconds must be >= 1');
         }
         if ($slots < 1) {
             throw new \InvalidArgumentException('slots must be >= 1');
+        }
+        if ($maxConcurrentSessions < 0) {
+            throw new \InvalidArgumentException('maxConcurrentSessions must be >= 0 (0 = no gate)');
+        }
+        if ($sessionLeaseSeconds < 1) {
+            throw new \InvalidArgumentException('sessionLeaseSeconds must be >= 1');
         }
         if ($requestTimeoutSeconds <= 0) {
             throw new \InvalidArgumentException('requestTimeoutSeconds must be > 0');
@@ -85,13 +109,15 @@ final class Config
             $stateDir,
             $socket,
             (float)($raw['request_timeout_seconds'] ?? self::DEFAULT_REQUEST_TIMEOUT_S),
-            (int)($raw['login_limit'] ?? 1),
+            (int)($raw['login_limit'] ?? 0),
             (int)($raw['login_window_seconds'] ?? 60),
             (int)($raw['slots'] ?? 8),
             (int)($raw['handoff_runtime_seconds'] ?? 2700),
             (int)($raw['rotation_dwell_seconds'] ?? 300),
             isset($raw['pin']) ? (string)$raw['pin'] : null,
             (string)($raw['login_gate_key'] ?? 'credential'),
+            (int)($raw['max_concurrent_sessions'] ?? 0),
+            (int)($raw['session_lease_seconds'] ?? 900),
         );
     }
 

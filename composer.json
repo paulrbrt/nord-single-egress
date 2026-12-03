@@ -1,17 +1,20 @@
 {
     "name": "paulrbrt/nord-single-egress",
-    "description": "One egress process for a single-device VPN account: shared login gate, warm tunnel reuse, handoff and rotation, over a local socket. Keeps a NordVPN-style account within its concurrent-session and login-rate limits while many workers keep using it.",
+    "description": "One egress process for a single-device VPN account: a concurrent-session lease gate and an optional login-rate gate, warm tunnel reuse, handoff and rotation over a local socket. Keeps a NordVPN-style account inside the limit it actually has while many workers keep using it.",
     "type": "library",
     "license": "MIT",
     "keywords": [
-        "nordvpn",
-        "vpn",
+        "concurrency",
         "egress",
-        "proxy",
-        "single-device",
-        "rate-limit",
+        "http-client",
+        "lease",
         "login-gate",
-        "http-client"
+        "nordvpn",
+        "proxy",
+        "rate-limit",
+        "session-gate",
+        "single-device",
+        "vpn"
     ],
     "require": {
         "php": ">=8.1",

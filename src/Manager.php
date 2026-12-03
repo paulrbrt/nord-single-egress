@@ -31,7 +31,7 @@ namespace NordSingleEgress;
  */
 final class Manager
 {
-    /** @var array<string, array{transport: Transport, path: ExitPath, opened: float, used: float, strikes: int}> */
+    /** @var array<string, array{transport: Transport, path: ExitPath, opened: float, used: float, strikes: int, lease: ?string}> */
     private array $tunnels = [];
 
     /** @var array<string, array{pressure: int, cooling_until: ?float}> keyed by exit id */
@@ -49,12 +49,27 @@ final class Manager
     /** @var \Closure(): float */
     private \Closure $now;
 
+    private ?SessionGate $sessionGate;
+
     public function __construct(
         private readonly Config $config,
         private readonly LoginGate $gate,
         ?callable $factory = null,
         ?\Closure $now = null,
+        ?SessionGate $sessionGate = null,
     ) {
+        // THE CONCURRENT CAP IS THE REAL SINGLE-DEVICE SHAPE. When it is
+        // configured, a tunnel takes a lease before it opens and gives it back
+        // when it closes, so healthy churn (reconnects, rotations, restarts)
+        // never spends a login budget the account never had.
+        $this->sessionGate = $sessionGate;
+        if ($this->sessionGate === null && $this->config->maxConcurrentSessions > 0) {
+            $this->sessionGate = new SessionGate(
+                $this->config->stateDir,
+                $this->config->maxConcurrentSessions,
+                $this->config->sessionLeaseSeconds,
+            );
+        }
         $this->factory = $factory !== null
             ? \Closure::fromCallable($factory)
             : static fn (): Transport => new CurlTransport();
@@ -81,17 +96,29 @@ final class Manager
         // rotates when the dwell allows, and one fresh attempt is made before
         // the caller sees the error.
         $last = null;
-        for ($attempt = 1; $attempt <= 3; $attempt++) {
+        // ONLY IDEMPOTENT METHODS MAY BE REPLAYED. A POST that reached the
+        // origin and lost its reply looks identical to one that never arrived,
+        // and re-sending a money action is how one ticket becomes two.
+        $method = strtoupper($method);
+        $attempts = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true) ? 3 : 1;
+        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
             $tunnel = $this->ensureTunnel($origin);
             $this->tunnels[$origin]['used'] = ($this->now)();
+            if (($this->tunnels[$origin]['lease'] ?? null) !== null) {
+                $this->sessionGate?->touch((string)$this->tunnels[$origin]['lease'], $this->config->loginGateKey);
+            }
             try {
-                return $tunnel->request(
+                $response = $tunnel->request(
                     $method,
                     $url,
                     $headers,
                     $body,
                     $timeoutSeconds ?? $this->config->requestTimeoutSeconds,
                 );
+                // A served request clears the strike count: only two STRAIGHT
+                // deaths may drop a healthy tunnel.
+                $this->tunnels[$origin]['strikes'] = 0;
+                return $response;
             } catch (TransportException $e) {
                 $last = $e;
                 $this->tunnels[$origin]['strikes']++;
@@ -109,7 +136,15 @@ final class Manager
     private function ensureTunnel(string $origin): Transport
     {
         if (isset($this->tunnels[$origin]) && $this->tunnels[$origin]['transport']->isOpen()) {
-            return $this->tunnels[$origin]['transport'];
+            // A warm tunnel whose lease has expired is NOT counted by the gate
+            // any more: reusing it would silently exceed the concurrent cap.
+            $lease = $this->tunnels[$origin]['lease'] ?? null;
+            if ($lease !== null && $this->sessionGate !== null
+                && !$this->sessionGate->touch((string)$lease, $this->config->loginGateKey)) {
+                $this->dropTunnel($origin);
+            } else {
+                return $this->tunnels[$origin]['transport'];
+            }
         }
         unset($this->tunnels[$origin]);
 
@@ -117,15 +152,37 @@ final class Manager
             $this->evictLeastRecentlyUsed();
         }
 
-        // The login is paid BEFORE the tunnel opens: a failure to open still
-        // spent the provider's budget, and the gate must reflect that.
-        // One key for the whole manager: the account has one login budget no
-        // matter how many origins ask for it.
-        $this->gate->acquire($this->config->loginGateKey);
+        // A CONCURRENT LEASE, when the account is limited by open tunnels.
+        // It is taken BEFORE the tunnel opens: a failure to open still holds a
+        // real session at the provider until it is closed.
+        $lease = null;
+        if ($this->sessionGate !== null) {
+            $lease = $this->sessionGate->acquire($this->config->loginGateKey);
+        }
+        // A RATE gate only when the caller configured one: loginLimit <= 0
+        // means this provider does not rate-limit logins (measured on NordVPN),
+        // and a rate gate would only refuse logins the account allows.
+        if ($this->config->loginLimit > 0) {
+            try {
+                $this->gate->acquire($this->config->loginGateKey);
+            } catch (\Throwable $e) {
+                if ($lease !== null) {
+                    $this->sessionGate?->release($lease, $this->config->loginGateKey);
+                }
+                throw $e;
+            }
+        }
 
-        $transport = ($this->factory)();
         $exit = $this->nextExit();
-        $transport->open($exit);
+        try {
+            $transport = ($this->factory)();
+            $transport->open($exit);
+        } catch (\Throwable $e) {
+            if ($lease !== null) {
+                $this->sessionGate?->release($lease, $this->config->loginGateKey);
+            }
+            throw $e;
+        }
 
         $this->tunnels[$origin] = [
             'transport' => $transport,
@@ -133,6 +190,7 @@ final class Manager
             'opened' => ($this->now)(),
             'used' => ($this->now)(),
             'strikes' => 0,
+            'lease' => $lease,
         ];
 
         return $transport;
@@ -221,9 +279,37 @@ final class Manager
 
     private function dropTunnel(string $origin): void
     {
-        if (isset($this->tunnels[$origin])) {
-            $this->tunnels[$origin]['transport']->close();
-            unset($this->tunnels[$origin]);
+        if (!isset($this->tunnels[$origin])) {
+            return;
+        }
+        // Unset BEFORE any I/O or gate call: if close() or release() throws,
+        // the tunnel must not stay in the map holding a lease forever.
+        $row = $this->tunnels[$origin];
+        unset($this->tunnels[$origin]);
+        try {
+            $row['transport']->close();
+        } catch (\Throwable) {
+            // A close that throws is still a closed tunnel for our purposes.
+        }
+        if (($row['lease'] ?? null) !== null) {
+            try {
+                // The session is really closed: give the concurrent slot back
+                // at once rather than waiting for the lease to expire.
+                $this->sessionGate?->release((string)$row['lease'], $this->config->loginGateKey);
+            } catch (\Throwable) {
+                // The lease expires on its own; a close path must not throw.
+            }
+        }
+    }
+
+    public function __destruct()
+    {
+        try {
+            foreach (array_keys($this->tunnels) as $origin) {
+                $this->dropTunnel($origin);
+            }
+        } catch (\Throwable) {
+            // Never throw during shutdown.
         }
     }
 
@@ -293,7 +379,8 @@ final class Manager
         foreach (array_keys($this->tunnels) as $origin) {
             $this->dropTunnel($origin);
         }
-        return new Handoff($warm, $this->config->loginWindowSeconds);
+        $parallel = $this->config->loginLimit < 1;
+        return new Handoff($warm, $this->config->loginWindowSeconds, $parallel);
     }
 
     /** @return array<string, mixed> */
@@ -326,9 +413,38 @@ final class Manager
             'rotations' => $this->rotations,
             'last_rotation_at' => $this->lastRotationAt,
             'gate_wait_s' => round($this->gate->remaining($this->config->loginGateKey), 3),
+            'sessions' => $this->sessionGate?->status($this->config->loginGateKey),
             'paths' => array_map(static fn (ExitPath $p): array => $p->toArray(), $this->config->paths),
             'pressure' => $pressure,
         ];
+    }
+
+    /**
+     * Refresh every live lease, dropping tunnels whose lease was lost.
+     *
+     * Call this from the serving loop (every lease_seconds/3): a warm tunnel
+     * that sits idle between requests must not expire out of the cap, and a
+     * lease lost to a crashed sibling must not keep a tunnel in the map.
+     *
+     * @return int number of tunnels dropped
+     */
+    public function heartbeat(): int
+    {
+        if ($this->sessionGate === null) {
+            return 0;
+        }
+        $dropped = 0;
+        foreach (array_keys($this->tunnels) as $origin) {
+            $lease = $this->tunnels[$origin]['lease'] ?? null;
+            if ($lease === null) {
+                continue;
+            }
+            if (!$this->sessionGate->touch((string)$lease, $this->config->loginGateKey)) {
+                $this->dropTunnel($origin);
+                $dropped++;
+            }
+        }
+        return $dropped;
     }
 
     /** Warm origins, for tests and status output. @return list<string> */

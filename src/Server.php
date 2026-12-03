@@ -385,7 +385,10 @@ final class Server
         return match ($op) {
             'request' => $this->doRequest($args),
             'stats' => $this->manager->stats(),
-            'handoff' => $this->manager->handoff()->toArray(),
+            // A handoff closes every tunnel: keeping the socket would leave
+            // the lane served by a cold process and block the successor with
+            // AlreadyServed. The reply is written first, then the loop stops.
+            'handoff' => $this->handoffAndStop(),
             'rotate' => [
                 'rotated' => $this->manager->rotate((string)($args['reason'] ?? 'requested')),
                 'stats' => $this->manager->stats(),
@@ -405,6 +408,19 @@ final class Server
      * @param array<string, mixed> $args
      * @return array<string, mixed>
      */
+    /**
+     * Close every tunnel, report the warm-up cost, then let the loop exit so a
+     * successor can bind the socket.
+     *
+     * @return array<string, mixed>
+     */
+    private function handoffAndStop(): array
+    {
+        $handoff = $this->manager->handoff();
+        $this->stop();
+        return $handoff->toArray();
+    }
+
     private function doRequest(array $args): array
     {
         foreach (['origin', 'url'] as $required) {

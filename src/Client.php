@@ -123,9 +123,10 @@ final class Client
         $socket = $this->connect();
         $id = Protocol::newId();
         $line = Protocol::encodeRequest($id, $op, $args);
-        if (@fwrite($socket, $line) === false) {
+        $written = @fwrite($socket, $line);
+        if ($written === false || $written !== strlen($line)) {
             $this->close();
-            throw new ConnectionLost("egress: write failed on {$this->socketPath}");
+            throw new ConnectionLost("egress: short write on {$this->socketPath}");
         }
         $replyLine = Protocol::readLine($socket);
         try {
@@ -166,6 +167,14 @@ final class Client
                 "egress: cannot connect to {$this->socketPath}: {$errstr} ({$errno})"
             );
         }
+        // A read timeout, not only a connect timeout: the server answers
+        // synchronously, so a wedged tunnel must fail this caller instead of
+        // hanging every worker that shares the socket.
+        stream_set_timeout(
+            $socket,
+            (int)$this->timeoutSeconds,
+            (int)round(($this->timeoutSeconds - (int)$this->timeoutSeconds) * 1_000_000),
+        );
         $this->socket = $socket;
         return $socket;
     }

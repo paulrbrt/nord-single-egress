@@ -113,10 +113,17 @@ final class CurlTransport implements Transport
         }
         // No budget passed means "the baseline", not "no limit": a silent
         // unlimited read is the one default a transport must never have.
-        $timeoutSeconds ??= $this->defaultTimeoutSeconds;
+        // A non-positive timeout makes curl wait FOREVER (0 = no limit), and a
+        // negative one makes curl_setopt_array fail mid-list so later options
+        // (including the write/header callbacks) are silently dropped. Both are
+        // caller bugs; the safe read is this transport's own baseline.
+        if ($timeoutSeconds === null || $timeoutSeconds <= 0.0) {
+            $timeoutSeconds = $this->defaultTimeoutSeconds;
+        }
 
         $handle = $this->handle;
         $responseHeaders = [];
+        $seenHeaders = [];
         $status = 0;
         $started = microtime(true);
 
@@ -136,7 +143,20 @@ final class CurlTransport implements Transport
                     $responseHeaders = [];
                 } elseif (str_contains($trimmed, ':')) {
                     [$name, $value] = explode(':', $trimmed, 2);
-                    $responseHeaders[trim($name)] = trim($value);
+                    // Duplicate headers are normal (three Set-Cookie lines are one
+            // response). Collapsing them silently drops session cookies, so
+            // repeated names are joined; Set-Cookie keeps every value.
+            $name = trim($name);
+            $value = trim($value);
+            $key = strtolower($name);
+            if (isset($responseHeaders[$name])) {
+                $responseHeaders[$name] .= "\n" . $value;
+            } elseif (isset($seenHeaders[$key]) && $seenHeaders[$key] !== $name) {
+                $responseHeaders[$seenHeaders[$key]] .= "\n" . $value;
+            } else {
+                $seenHeaders[$key] = $name;
+                $responseHeaders[$name] = $value;
+            }
                 }
                 return strlen($line);
             },

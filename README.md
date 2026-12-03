@@ -15,9 +15,21 @@ composer require paulrbrt/nord-single-egress
 
 ## The problem this solves
 
-A single-device VPN account gives you one credential and two limits:
+A single-device VPN account gives you one credential and usually two limits:
 
-- **a login rate** (NordVPN: about one login per 60 seconds per account), and
+- **a session cap** — how many tunnels may be OPEN at once. This is the real
+  limit on a NordVPN account: **12 simultaneous tunnels measured** (12 opened
+  in under a second; 16 requests answered 4 refusals; 20 answered 8), and
+- **a login rate** — how many logins per window, on providers that enforce one.
+  **A NordVPN account measured on 2026-12-03 does NOT**: a full minute of logins
+  at any pace was not throttled. Do not configure a rate gate for an account
+  that has none: it spends the budget on healthy churn (reconnects, rotations,
+  restarts) and then refuses logins the account would have allowed.
+
+The old text here said "about one login per 60 seconds", and that was wrong for
+this provider and cost a fleet real logins. The two limits are modelled
+separately on purpose:
+
 - **a session cap** (a small number of concurrent tunnels; opening more is
   treated as account sharing).
 
@@ -34,7 +46,8 @@ tunnels are reused, and a restart hands over instead of starting cold.
 
 | Piece | What it does |
 |---|---|
-| `LoginGate` | Cross-process gate: at most `login_limit` logins per `login_window_seconds`, enforced with `flock` + a state file. Every tunnel opens through it. |
+| `SessionGate` | **The concurrent-session limit**: a lease per OPEN tunnel, released when it closes, reaped when a process dies. Use this when the account is limited by simultaneous tunnels (it usually is). |
+| `LoginGate` | Cross-process **rate** gate: at most `login_limit` logins per `login_window_seconds`, enforced with `flock` + a state file. Only for providers that actually rate-limit logins (`login_limit: 0` disables it). |
 | `Manager` | Owns the warm tunnels. Reuses a warm tunnel for its origin, bounds the set to `slots` with LRU eviction, rotates on pressure, and performs a declared handoff. |
 | `CurlTransport` | The real network transport: one reusable curl handle per tunnel, keep-alive, proxy credential, HTTP/2. |
 | `Server` / `Client` | A unix-socket JSON-line protocol. A worker can be restarted freely — it never held a tunnel. |
@@ -70,20 +83,26 @@ spend a login.
 
 ## The rules it encodes
 
-1. **A login is a shared, rationed resource.** The gate is the only place a
-   login is spent, and it is spent *before* the tunnel opens — a failed open
-   still costs what the provider saw.
+1. **A login is spent only when a tunnel is actually needed.** There is no
+   timer that logs in: the concurrent-session gate hands out a LEASE per open
+   tunnel and gives it back when the tunnel closes, so churn (reconnects,
+   rotations, recycles) costs no session at all. On an account with a login
+   RATE, `LoginGate` is the other half and is spent *before* the open — a failed
+   open still costs what the provider saw.
 2. **Reuse beats re-open.** A request to an origin with a warm tunnel rides it.
    Fresh tunnels are for new origins and for rotations only.
-3. **A bound, not a pile.** `slots` caps the warm set; the least-recently-used
+3. **A bound, not a pile.** `slots` caps the warm set and
+   `max_concurrent_sessions` caps the OPEN tunnels; the least-recently-used
    closes before a new one opens, so the account's session cap is respected by
-   construction.
+   construction and never exceeded by bookkeeping.
 4. **Rotation is rare and measured.** It happens on pressure (two straight
    transport deaths, or an empty-answer wave you report) and never more often
    than `rotation_dwell_seconds`.
-5. **A handoff is declared, not discovered.** `handoff()` closes the tunnels
-   and returns the warm-up cost (`warm_origins × login window`), so a recycle
-   is a planned degradation instead of an outage.
+5. **A handoff is declared, not discovered.** `handoff()` closes every tunnel,
+   releases its lease and returns the warm-up cost. On a concurrency-gated
+   account that cost is ~0: the successor opens its tunnels in parallel
+   (`Handoff::parallel`). On a rate-gated one it is `warm_origins × login
+   window`. Either way a recycle is a planned, priced event.
 
 ## Observability
 
@@ -96,7 +115,8 @@ production:
   "warm_count": 1,
   "slots": 8,
   "rotations": 2,
-  "gate_wait_s": 0.0
+  "gate_wait_s": 0.0,
+  "sessions": {"limit": 10, "live": 2, "free": 8, "leases": []}
 }
 ```
 

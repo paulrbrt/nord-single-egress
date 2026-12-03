@@ -4,6 +4,37 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- **`SessionGate`: the concurrent-session limit, modelled correctly.** A lease
+  per OPEN tunnel, released when the tunnel closes and reaped when a process
+  dies without releasing it (`lease_seconds`). This is the limit most accounts
+  actually have; a VPN account measured on 2026-12-03 allowed **12 simultaneous
+  tunnels and no per-minute login rate** (12 logins in under a second; 16
+  requests answered 4 refusals; 20 answered 8).
+- `Config::$maxConcurrentSessions` (0 = off) and `Config::$sessionLeaseSeconds`,
+  plus the `max_concurrent_sessions` / `session_lease_seconds` config keys.
+- `Manager` takes a session lease per tunnel and releases it on eviction,
+  rotation, handoff and destruction; it refreshes the lease while a tunnel is
+  used. `stats()['sessions']` reports the live lease count.
+
+### Changed
+
+- **`login_limit: 0` disables the rate gate** instead of being rejected. Both
+  limits now exist explicitly: the rate gate for providers that rate-limit
+  logins, the session gate for providers that cap open tunnels.
+- `Handoff` reports the two shapes honestly: a concurrency-gated successor
+  opens its tunnels in parallel (`warmup_seconds` = 0), a rate-gated one pays
+  one login window per warm origin.
+- README and `examples/config.php` now state the measured limits instead of the
+  old "about one login per 60 seconds" claim, which was wrong for NordVPN.
+
+## [0.3.0] - 2026-11-30
+
+- Rotation actually moves the exit; audit fixes across the library.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

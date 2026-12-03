@@ -38,6 +38,18 @@ final class ExitPath
             && filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
             throw new \InvalidArgumentException("exit {$id}: address must be an IPv4 address");
         }
+        // VALIDATE THE SCHEME. An unknown scheme currently falls through to
+        // CURLPROXY_HTTP, so a typo like "sock5h" sends the service
+        // credentials to an HTTP proxy instead of failing loudly.
+        $allowed = ['http', 'https', 'socks5', 'socks5h'];
+        if (!in_array(strtolower($scheme), $allowed, true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'exit %s: unsupported scheme "%s" (use %s)',
+                $id,
+                $scheme,
+                implode(', ', $allowed)
+            ));
+        }
     }
 
     public function url(): string

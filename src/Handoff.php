@@ -20,6 +20,7 @@ final class Handoff
     public function __construct(
         public readonly array $warm,
         public readonly int $loginWindowSeconds,
+        public readonly bool $parallel = false,
     ) {
     }
 
@@ -30,6 +31,13 @@ final class Handoff
 
     public function warmupSeconds(): int
     {
+        // A CONCURRENCY-GATED account has no login rate to spend: the
+        // successor opens its tunnels in parallel and the warm-up costs one
+        // round trip, not one window per origin (measured: 12 tunnels open in
+        // under a second). Only a rate-gated account pays per window.
+        if ($this->parallel) {
+            return 0;
+        }
         return $this->warmCount() * $this->loginWindowSeconds;
     }
 
@@ -40,7 +48,9 @@ final class Handoff
             'warm_origins' => $this->warmCount(),
             'warmup_budget_s' => $this->warmupSeconds(),
             'warm' => $this->warm,
-            'note' => 'the successor re-logins one warm origin per login window',
+            'note' => $this->parallel
+                ? 'the successor opens its tunnels in parallel (concurrency-gated account)'
+                : 'the successor re-logins one warm origin per login window',
         ];
     }
 }
