@@ -4,6 +4,40 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-03
+
+### Fixed (regressions and over-claims found by the post-release audit)
+
+- **Cap admission no longer stalls a single-threaded server.** `Manager`'s
+  internal `SessionGate` is created fail-fast (`waitSeconds: 0`): it makes one
+  evict-and-retry, never a multi-second block. A 5 s wait used to freeze the
+  whole serving loop whenever a new origin arrived at the cap.
+- **The liveness probe can no longer fail OPEN.** `pidAlive()` is three-state:
+  a lease is reaped only on PROOF of death (`posix_kill` false + `ESRCH`, or a
+  missing `/proc/<pid>` when `/proc` is readable). Without posix, with
+  `open_basedir`, or on any inconclusive probe an owner is treated as ALIVE, so
+  a live lease is never silently freed (which disabled the cap).
+- **A partially-opened tunnel is closed, not just unleased** when `open()`
+  throws: releasing first could free the slot while the provider session stayed
+  open.
+- **`release()` checks ownership**: a same-host lease can only be returned by
+  the pid that took it (a token is a capability, not a bearer pass).
+- **`handoff()` tells the truth**: a concurrency-gated successor's warm-up is
+  ~1 s serial (measured 12 tunnels in <1 s), not 0, and not "parallel".
+- **Config coherence**: `sessionLeaseSeconds >= 3`, `sessionLeaseSeconds >
+  requestTimeoutSeconds`, and `slots <= maxConcurrentSessions` when the gate is
+  on.
+- Stale `.tmp` state files left by a killed writer are swept on the write path.
+
+### Tests
+
+103 checks, including a real multi-process race (3 forks against a cap of 2)
+in place of the old same-process "two processes" check.
+
+### Deprecated
+
+0.4.0 shipped the cap-stall and the fail-open liveness probe above; use 0.4.1.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

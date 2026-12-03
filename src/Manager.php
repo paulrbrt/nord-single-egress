@@ -67,10 +67,15 @@ final class Manager
         // never spends a login budget the account never had.
         $this->sessionGate = $sessionGate;
         if ($this->sessionGate === null && $this->config->maxConcurrentSessions > 0) {
+            // FAIL FAST at the cap: this manager is called from a
+            // single-threaded server, so a multi-second gate wait would freeze
+            // every other client. One evict-and-retry is the only queue; the
+            // caller decides whether to retry later.
             $this->sessionGate = new SessionGate(
                 $this->config->stateDir,
                 $this->config->maxConcurrentSessions,
                 $this->config->sessionLeaseSeconds,
+                0,
             );
         }
         $this->factory = $factory !== null
@@ -184,10 +189,19 @@ final class Manager
         }
 
         $exit = $this->nextExit();
+        $transport = null;
         try {
             $transport = ($this->factory)();
             $transport->open($exit);
         } catch (\Throwable $e) {
+            // The transport may have reached the provider before it threw:
+            // close it, or the lease is freed while a real session stays open.
+            if ($transport instanceof Transport) {
+                try {
+                    $transport->close();
+                } catch (\Throwable) {
+                }
+            }
             if ($lease !== null) {
                 $this->sessionGate?->release($lease, $this->config->loginGateKey);
             }

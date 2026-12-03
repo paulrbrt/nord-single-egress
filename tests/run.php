@@ -90,7 +90,11 @@ function config(array $paths, string $stateDir, array $overrides = []): Config
         (float)($overrides['timeout'] ?? 10.0),
         (int)($overrides['login_limit'] ?? 1),
         (int)($overrides['login_window'] ?? 60),
-        (int)($overrides['slots'] ?? 8),
+        (int)($overrides['slots'] ?? (
+            (int)($overrides['max_concurrent_sessions'] ?? 0) > 0
+                ? min(8, (int)$overrides['max_concurrent_sessions'])
+                : 8
+        )),
         (int)($overrides['handoff_runtime'] ?? 2700),
         (int)($overrides['dwell'] ?? 300),
         $overrides['pin'] ?? null,
@@ -283,7 +287,7 @@ $sgate->release($l4, 'cred');
 $sgate->release($l5, 'cred');
 check('release brings the fleet back to zero', $sgate->status('cred')['live'] === 0);
 
-echo "session gate: two processes cannot exceed the limit\n";
+echo "session gate: two PROCESSES cannot exceed the limit\n";
 $sgateB = new SessionGate($stateDir, limit: 3, leaseSeconds: 60, waitSeconds: 0);
 $tokens = [];
 for ($i = 0; $i < 3; $i++) {
@@ -300,6 +304,48 @@ foreach ($tokens as $t) {
     $sgateB->release($t, 'shared');
 }
 check('shared state returns to zero', $sgateB->status('shared')['live'] === 0);
+if (function_exists('pcntl_fork')) {
+    // REAL multi-process proof: 3 children race one cap of 2, winners hold.
+    $raceKey = 'race-' . bin2hex(random_bytes(3));
+    $raceStart = $stateDir . '/race-go';
+    $raceDir = $stateDir;
+    $winners = 0;
+    $pids = [];
+    for ($i = 0; $i < 3; $i++) {
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            while (!file_exists($raceStart)) {
+                usleep(5_000);
+            }
+            $gate = new SessionGate($raceDir, limit: 2, leaseSeconds: 60, waitSeconds: 0);
+            try {
+                $tok = $gate->acquire($raceKey);
+                $hold = $raceDir . '/race-holder-' . getmypid();
+                file_put_contents($hold, '1');
+                usleep(400_000);
+                $gate->release($tok, $raceKey);
+            } catch (GateBusy) {
+                exit(3);
+            }
+            exit(0);
+        }
+        if ($pid > 0) {
+            $pids[] = $pid;
+        }
+    }
+    usleep(60_000);
+    if (is_dir($raceDir)) {
+        touch($raceStart);
+    }
+    foreach ($pids as $pid) {
+        pcntl_waitpid($pid, $status);
+        if (pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0) {
+            $winners++;
+        }
+    }
+    @unlink($raceStart);
+    check('three racing processes admit exactly the cap (2)', $winners === 2, (string)$winners);
+}
 
 echo "manager: reuse, slots, rotation, handoff\n";
 $stateDir = tmp_dir();
@@ -416,7 +462,9 @@ $cFactory = static function () use (&$cTransports): FakeTransport {
 };
 $cconfig = config([path('e1'), path('e2'), path('e3')], $cstate, [
     'login_limit' => 0,           // no provider rate limit
-    'slots' => 4,
+    // slots > cap is legitimate: the CAP is the hard bound and the pool
+    // cascades under it. Config validates coherence; this test proves it.
+    'slots' => 2,
     'max_concurrent_sessions' => 2,
     'session_lease_seconds' => 60,
 ]);

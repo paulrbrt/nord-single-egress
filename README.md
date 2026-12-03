@@ -92,17 +92,19 @@ spend a login.
 2. **Reuse beats re-open.** A request to an origin with a warm tunnel rides it.
    Fresh tunnels are for new origins and for rotations only.
 3. **A bound, not a pile.** `slots` caps the warm set and
-   `max_concurrent_sessions` caps the OPEN tunnels; the least-recently-used
-   closes before a new one opens, so the account's session cap is respected by
-   construction and never exceeded by bookkeeping.
+   `max_concurrent_sessions` caps the OPEN tunnels (a lease per open tunnel). At
+   the cap the least-recently-used tunnel is closed before a new one opens, so
+   the account's session limit is respected in the normal path and a stale or
+   corrupt gate fails closed rather than admitting an extra tunnel.
 4. **Rotation is rare and measured.** It happens on pressure (two straight
    transport deaths, or an empty-answer wave you report) and never more often
    than `rotation_dwell_seconds`.
 5. **A handoff is declared, not discovered.** `handoff()` closes every tunnel,
    releases its lease and returns the warm-up cost. On a concurrency-gated
-   account that cost is ~0: the successor opens its tunnels in parallel
-   (`Handoff::parallel`). On a rate-gated one it is `warm_origins × login
-   window`. Either way a recycle is a planned, priced event.
+   account the successor pays one connection round trip per tunnel (~1 s for
+   the measured 12, `Handoff::parallel`) instead of one login window; on a
+   rate-gated one it is `warm_origins × login window`. A recycle is a planned,
+   priced event.
 
 ## Observability
 

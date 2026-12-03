@@ -130,6 +130,16 @@ final class SessionGate
         try {
             $live = $this->liveLeases($key, ($this->now)());
             if (isset($live[$token])) {
+                $ownerPid = (int)($live[$token]['pid'] ?? 0);
+                $ownerHost = (string)($live[$token]['host'] ?? '');
+                // A token is a capability: only its owning process on this host
+                // may hand the slot back. Foreign-host releases keep working
+                // (the host cannot be verified from here) and are reaped by TTL.
+                if ($ownerPid > 0 && $ownerHost === (string)gethostname() && $ownerPid !== getmypid()) {
+                    throw new \InvalidArgumentException(
+                        'session gate: lease belongs to pid ' . $ownerPid . ', not ' . getmypid()
+                    );
+                }
                 unset($live[$token]);
                 $this->write($key, $live);
             }
@@ -227,16 +237,37 @@ final class SessionGate
         return $live;
     }
 
+    /**
+     * Three-state liveness: dead only on PROOF, alive when unknown.
+     *
+     * A probe that cannot run (no posix, no /proc, open_basedir) must never
+     * report "dead": that would reap a live lease and silently disable the cap,
+     * which is worse than paying the TTL on a genuinely dead holder.
+     */
     private function pidAlive(int $pid): bool
     {
         if ($pid <= 0) {
             return false;
         }
         if (function_exists('posix_kill')) {
-            return @posix_kill($pid, 0) || (function_exists('posix_get_last_error')
-                && posix_get_last_error() === 1); // EPERM: alive, another user
+            if (@posix_kill($pid, 0)) {
+                return true;
+            }
+            if (function_exists('posix_get_last_error')) {
+                $errno = posix_get_last_error();
+                if ($errno === 1) {          // EPERM: alive, another user
+                    return true;
+                }
+                if ($errno === 3) {          // ESRCH: proven gone
+                    return false;
+                }
+            }
+            return true;                     // inconclusive: assume alive
         }
-        return is_dir('/proc/' . $pid);
+        if (is_dir('/proc/self')) {
+            return is_dir('/proc/' . $pid);
+        }
+        return true;                         // no probe available: alive
     }
 
     private function newToken(string $key): string
@@ -279,6 +310,7 @@ final class SessionGate
         if (!is_dir($dir) && !@mkdir($dir, 0770, true) && !is_dir($dir)) {
             throw new EgressException("cannot create session-gate dir {$dir}");
         }
+        $this->sweepStaleTemps(dirname($path));
         $tmp = $path . '.tmp.' . getmypid();
         try {
             $payload = json_encode($leases, JSON_THROW_ON_ERROR);
@@ -292,6 +324,18 @@ final class SessionGate
         if (!@rename($tmp, $path)) {
             @unlink($tmp);
             throw new EgressException("cannot replace session gate {$path}");
+        }
+    }
+
+    /** Remove temp files a killed writer left behind (bounded by lease age). */
+    private function sweepStaleTemps(string $dir): void
+    {
+        $cutoff = time() - max(60, $this->leaseSeconds * 4);
+        foreach ((array)@glob($dir . '/*.json.tmp.*') as $tmp) {
+            $at = @filemtime((string)$tmp);
+            if ($at !== false && $at < $cutoff) {
+                @unlink((string)$tmp);
+            }
         }
     }
 

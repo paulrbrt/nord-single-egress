@@ -74,8 +74,29 @@ final class Config
         if ($sessionLeaseSeconds < 1) {
             throw new \InvalidArgumentException('sessionLeaseSeconds must be >= 1');
         }
+        if ($sessionLeaseSeconds < 3) {
+            throw new \InvalidArgumentException(
+                'sessionLeaseSeconds must be >= 3 (a heartbeat needs room to run)'
+            );
+        }
+        if ($maxConcurrentSessions > 0 && $slots > $maxConcurrentSessions) {
+            throw new \InvalidArgumentException(sprintf(
+                'slots (%d) must not exceed maxConcurrentSessions (%d): '
+                . 'the warm set can never be larger than the open-tunnel cap',
+                $slots,
+                $maxConcurrentSessions
+            ));
+        }
         if ($requestTimeoutSeconds <= 0) {
             throw new \InvalidArgumentException('requestTimeoutSeconds must be > 0');
+        }
+        if ($sessionLeaseSeconds <= $requestTimeoutSeconds) {
+            throw new \InvalidArgumentException(sprintf(
+                'sessionLeaseSeconds (%d) must exceed requestTimeoutSeconds (%d): '
+                . 'a request must not outlive the lease that counts its tunnel',
+                $sessionLeaseSeconds,
+                $requestTimeoutSeconds
+            ));
         }
     }
 
