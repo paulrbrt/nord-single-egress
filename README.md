@@ -13,6 +13,23 @@ test suite runs offline.
 composer require paulrbrt/nord-single-egress
 ```
 
+## What this library is not
+
+It is **standalone and application-agnostic**. It knows nothing about the
+program that uses it: no domain names, no provider APIs, no business rules, no
+knowledge of what a request is *for*. Its whole vocabulary is origins, exits,
+tunnels, leases and logins.
+
+That is deliberate. An application that needs something this library does not
+model — retry policy, per-provider pacing, cache fallbacks, request shaping —
+adapts that **outside** the library (a thin adapter in the consuming
+application). A patch here for one application's special case is a bug report
+against the design: it turns a reusable egress engine into a fragment of that
+application.
+
+Its only ties are the PHP standard library and `ext-curl`/`ext-json`; the
+offline tests stand in for a VPN provider with a fake transport.
+
 ## The problem this solves
 
 A single-device VPN account gives you one credential and usually two limits:
