@@ -40,12 +40,14 @@ final class Protocol
                 // a slow tunnel. Both are ConnectionLost from the caller's
                 // point of view, and neither may hang the process.
                 $meta = @stream_get_meta_data($stream);
+                // The request WAS written before this read: the server may have
+                // executed it, so these are not retryable by default.
                 if (is_array($meta) && !empty($meta['timed_out'])) {
-                    throw new ConnectionLost('line: read timed out waiting for the egress reply');
+                    throw new ConnectionLost('line: read timed out waiting for the egress reply', false);
                 }
                 throw new ConnectionLost($buffer === ''
                     ? 'line: the peer closed before a reply'
-                    : 'line: the peer closed mid-line');
+                    : 'line: the peer closed mid-line', false);
             }
             $buffer .= $chunk;
             if (str_ends_with($buffer, "\n")) {

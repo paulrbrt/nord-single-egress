@@ -5,13 +5,26 @@ declare(strict_types=1);
 namespace NordSingleEgress;
 
 /**
- * The local socket to the egress process died mid-call.
+ * The socket to the egress process was lost.
  *
- * Raised when a write fails, the peer closes, or the reply cannot be read as
- * an answer to this request: the caller never got a result, so retrying once
- * on a fresh connection is safe by construction. A server-reported error is
- * NOT this: that answer is the truth and is handed to the caller as it is.
+ * It carries ONE bit the caller needs: whether the request may have reached
+ * the server. A failed CONNECT means nothing was sent (safe to retry); a lost
+ * reply means the server may already have executed the request (a replay would
+ * execute it twice). The Client uses this to refuse to replay non-idempotent
+ * operations.
  */
 class ConnectionLost extends EgressException
 {
+    public function __construct(
+        string $message,
+        private readonly bool $retryable = false,
+    ) {
+        parent::__construct($message);
+    }
+
+    /** True when the caller knows nothing was delivered and may retry. */
+    public function mayRetry(): bool
+    {
+        return $this->retryable;
+    }
 }

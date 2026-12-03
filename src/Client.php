@@ -94,20 +94,27 @@ final class Client
      * @return array<string, mixed>
      * @throws EgressException
      */
+    /** Ops that cannot cause a side effect at the origin, so a lost reply is
+     *  safe to replay. Everything else (a request, a handoff, a rotation) is
+     *  executed by the server exactly once from this client's point of view. */
+    private const REPLAYABLE_OPS = ['stats'];
+
     private function call(string $op, array $args): array
     {
-        // A reused socket can be closed by the peer between calls (a server
-        // restart or a handoff). Retry once on a fresh connection: that costs
-        // nothing at the gate, because this client opens no tunnel itself.
-        // Retry what a fresh socket can fix (write failed, peer closed, no
-        // usable reply) and hand back everything else: a server-reported error
-        // is the answer, not a connection problem.
+        // A REUSED SOCKET CAN BE CLOSED BETWEEN CALLS; A REQUEST THAT WAS
+        // WRITTEN AND LOST MUST NOT BE REPLAYED. The server executes a request
+        // synchronously, so "peer closed after the write" and "read timed out"
+        // both mean the origin may have acted already. Only a failed CONNECT
+        // (nothing was sent) and a read-only op may retry.
+        $replayable = in_array($op, self::REPLAYABLE_OPS, true);
         for ($attempt = 1; ; $attempt++) {
             try {
-                return $this->callOnce($op, $args);
+                return $this->callOnce($op, $args, $replayable);
             } catch (ConnectionLost $e) {
                 $this->close();
-                if ($attempt >= 2) {
+                // A read-only op is safe to replay even when the outcome is
+                // unknown; anything else only retries a failed CONNECT.
+                if ($attempt >= 2 || (!$e->mayRetry() && !$replayable)) {
                     throw $e;
                 }
             }
@@ -118,7 +125,7 @@ final class Client
      * @param array<string, mixed> $args
      * @return array<string, mixed>
      */
-    private function callOnce(string $op, array $args): array
+    private function callOnce(string $op, array $args, bool $replayable = false): array
     {
         $socket = $this->connect();
         $id = Protocol::newId();
@@ -126,7 +133,11 @@ final class Client
         $written = @fwrite($socket, $line);
         if ($written === false || $written !== strlen($line)) {
             $this->close();
-            throw new ConnectionLost("egress: short write on {$this->socketPath}");
+            throw new ConnectionLost(
+                "egress: short write on {$this->socketPath}",
+                // Nothing usable reached the server: a connect-level failure.
+                true
+            );
         }
         $replyLine = Protocol::readLine($socket);
         try {
@@ -137,7 +148,10 @@ final class Client
         }
         if ($reply['id'] !== $id) {
             $this->close();
-            throw new ConnectionLost("egress: reply id mismatch on {$this->socketPath}");
+            throw new ConnectionLost(
+                "egress: reply id mismatch on {$this->socketPath}",
+                $replayable
+            );
         }
         if (!$reply['ok']) {
             $message = $reply['error'] ?? 'unknown egress error';
@@ -163,8 +177,10 @@ final class Client
             $this->timeoutSeconds,
         );
         if ($socket === false) {
-            throw new EgressException(
-                "egress: cannot connect to {$this->socketPath}: {$errstr} ({$errno})"
+            // Nothing was sent: a fresh socket can fix this, whatever the op.
+            throw new ConnectionLost(
+                "egress: cannot connect to {$this->socketPath}: {$errstr} ({$errno})",
+                true
             );
         }
         // A read timeout, not only a connect timeout: the server answers

@@ -98,10 +98,27 @@ final class Server
         /** @var array<int, array{stream: resource, buffer: string, out: string, partial_since: float, closing: bool}> $clients */
         $clients = [];
         try {
+            // Heartbeat interval: a third of the lease keeps idle warm tunnels
+            // counted by the concurrent gate (a lease that expires under an
+            // OPEN tunnel would let another process exceed the cap).
+            $heartbeatS = 0.0;
+            $leaseS = $this->config->sessionLeaseSeconds;
+            if ($this->config->maxConcurrentSessions > 0) {
+                $heartbeatS = max(1.0, $leaseS / 3.0);
+            }
+            $lastHeartbeat = 0.0;
             while ($this->running) {
                 $now = microtime(true);
                 if ($deadline !== null && $now >= $deadline) {
                     break;
+                }
+                if ($heartbeatS > 0.0 && $now - $lastHeartbeat >= $heartbeatS) {
+                    $lastHeartbeat = $now;
+                    try {
+                        $this->manager->heartbeat();
+                    } catch (\Throwable $e) {
+                        // Gate trouble must not kill the serving loop.
+                    }
                 }
 
                 $read = [$this->socket];

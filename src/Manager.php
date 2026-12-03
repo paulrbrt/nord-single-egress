@@ -51,6 +51,9 @@ final class Manager
 
     private ?SessionGate $sessionGate;
 
+    /** Release attempts that failed (the lease is reaped by expiry). */
+    private int $releaseFailures = 0;
+
     public function __construct(
         private readonly Config $config,
         private readonly LoginGate $gate,
@@ -104,9 +107,6 @@ final class Manager
         for ($attempt = 1; $attempt <= $attempts; $attempt++) {
             $tunnel = $this->ensureTunnel($origin);
             $this->tunnels[$origin]['used'] = ($this->now)();
-            if (($this->tunnels[$origin]['lease'] ?? null) !== null) {
-                $this->sessionGate?->touch((string)$this->tunnels[$origin]['lease'], $this->config->loginGateKey);
-            }
             try {
                 $response = $tunnel->request(
                     $method,
@@ -135,6 +135,11 @@ final class Manager
     /** The warm tunnel for an origin, opening one if needed. */
     private function ensureTunnel(string $origin): Transport
     {
+        if (isset($this->tunnels[$origin]) && !$this->tunnels[$origin]['transport']->isOpen()) {
+            // A transport that closed itself still holds a lease: drop it
+            // through the one path that closes and releases.
+            $this->dropTunnel($origin);
+        }
         if (isset($this->tunnels[$origin]) && $this->tunnels[$origin]['transport']->isOpen()) {
             // A warm tunnel whose lease has expired is NOT counted by the gate
             // any more: reusing it would silently exceed the concurrent cap.
@@ -146,8 +151,6 @@ final class Manager
                 return $this->tunnels[$origin]['transport'];
             }
         }
-        unset($this->tunnels[$origin]);
-
         if (count($this->tunnels) >= $this->config->slots) {
             $this->evictLeastRecentlyUsed();
         }
@@ -157,7 +160,14 @@ final class Manager
         // real session at the provider until it is closed.
         $lease = null;
         if ($this->sessionGate !== null) {
-            $lease = $this->sessionGate->acquire($this->config->loginGateKey);
+            try {
+                $lease = $this->sessionGate->acquire($this->config->loginGateKey);
+            } catch (GateBusy $busy) {
+                // At the fleet cap: freeing our own least-recently-used tunnel
+                // is the first move, before failing the new origin.
+                $this->evictLeastRecentlyUsed();
+                $lease = $this->sessionGate->acquire($this->config->loginGateKey);
+            }
         }
         // A RATE gate only when the caller configured one: loginLimit <= 0
         // means this provider does not rate-limit logins (measured on NordVPN),
@@ -296,8 +306,11 @@ final class Manager
                 // The session is really closed: give the concurrent slot back
                 // at once rather than waiting for the lease to expire.
                 $this->sessionGate?->release((string)$row['lease'], $this->config->loginGateKey);
-            } catch (\Throwable) {
-                // The lease expires on its own; a close path must not throw.
+            } catch (\Throwable $e) {
+                // The lease expires on its own; a close path must not throw,
+                // but a silent capacity leak is worth a log line.
+                ++$this->releaseFailures;
+                @error_log('nord-egress: session lease release failed: ' . $e->getMessage());
             }
         }
     }
@@ -412,8 +425,11 @@ final class Manager
             'slots' => $this->config->slots,
             'rotations' => $this->rotations,
             'last_rotation_at' => $this->lastRotationAt,
-            'gate_wait_s' => round($this->gate->remaining($this->config->loginGateKey), 3),
+            'gate_wait_s' => $this->config->loginLimit > 0
+                ? round($this->gate->remaining($this->config->loginGateKey), 3)
+                : null,
             'sessions' => $this->sessionGate?->status($this->config->loginGateKey),
+            'lease_release_failures' => $this->releaseFailures,
             'paths' => array_map(static fn (ExitPath $p): array => $p->toArray(), $this->config->paths),
             'pressure' => $pressure,
         ];

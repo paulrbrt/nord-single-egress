@@ -426,15 +426,42 @@ $c1 = $cm->request('https://a.example/x', 'GET', 'https://a.example/x');
 $c2 = $cm->request('https://b.example/x', 'GET', 'https://b.example/x');
 check('two origins open two tunnels under a cap of two',
     $c1->status === 200 && $c2->status === 200);
+// At the cap the manager frees its OWN least-recently-used tunnel first: a
+// bounded warm set must cascade instead of refusing a new origin.
+$c3 = $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
+check('at the cap a new origin evicts the LRU and is served', $c3->status === 200);
+$stats = $cm->stats();
+check('the warm set stays at the cap', $stats['warm_count'] === 2, (string)$stats['warm_count']);
+check('stats report the live sessions', ($stats['sessions']['live'] ?? -1) === 2, json_encode($stats['sessions'] ?? null));
+
+// A cap consumed by ANOTHER process cannot be evicted away: the refusal must
+// be typed, not swallowed. (Two leases taken outside this manager.)
+$cm->rotate('test'); // give this manager's leases back first
+$externGate = new SessionGate($cstate, limit: 2, leaseSeconds: 60, waitSeconds: 0);
+$extA = $externGate->acquire('credential');
+$extB = $externGate->acquire('credential');
+$fastConfig = config([path('e1'), path('e2')], $cstate, [
+    'login_limit' => 0,
+    'slots' => 2,
+    'max_concurrent_sessions' => 2,
+    'session_lease_seconds' => 60,
+]);
+$freshManager = new Manager(
+    $fastConfig,
+    new LoginGate($cstate, 1, 60, 1),
+    static fn (): Transport => new FakeTransport(),
+    null,
+    new SessionGate($cstate, 2, 60, 0),
+);
 $capBlocked = false;
 try {
-    $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
+    $freshManager->request('https://d.example/x', 'GET', 'https://d.example/x');
 } catch (GateBusy) {
     $capBlocked = true;
 }
-check('a third origin is refused at the concurrent cap', $capBlocked);
-$stats = $cm->stats();
-check('stats report the live sessions', ($stats['sessions']['live'] ?? -1) === 2, json_encode($stats['sessions'] ?? null));
+check('a cap held by another process is a typed refusal', $capBlocked);
+$externGate->release($extA, 'credential');
+$externGate->release($extB, 'credential');
 $cm->rotate('test');
 check('rotation releases every lease', ($cm->stats()['sessions']['live'] ?? -1) === 0);
 $c3 = $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
@@ -867,21 +894,68 @@ echo "client: reconnect after a dropped connection\n";
         for ($i = 0; $i < 100 && !file_exists($retrySocket); $i++) {
             usleep(20_000);
         }
-        $retryBody = '';
+        $retryStats = null;
         try {
-            $retryBody = (new Client($retrySocket, 2.0))
-                ->request('origin-a', 'GET', 'https://example.test/retry')
-                ->body;
+            $retryStats = (new Client($retrySocket, 2.0))->stats();
         } catch (\Throwable $e) {
-            $retryBody = 'error: ' . $e->getMessage();
+            $retryStats = 'error: ' . $e->getMessage();
         }
-        check('a dropped connection is retried on a fresh socket', $retryBody === 'after-restart', $retryBody);
+        check('a read-only op is retried on a fresh socket after a lost reply',
+            is_array($retryStats) && ($retryStats['status'] ?? null) === 200,
+            is_array($retryStats) ? 'answered' : (string)$retryStats);
         @unlink($retrySocket);
         if (function_exists('posix_kill')) {
             @posix_kill($pid, SIGTERM);
         }
         @pcntl_waitpid($pid, $status);
     }
+}
+
+echo "client: a request that lost its reply is NOT replayed\n";
+$dupeDir = tmp_dir();
+$dupeSocket = $dupeDir . '/egress.sock';
+$executionsFile = $dupeDir . '/executions';
+$pid = pcntl_fork();
+if ($pid === 0) {
+    // Child: accept one connection, count the request as EXECUTED, then close
+    // without answering. A replay would connect again and be counted twice.
+    $srv = @stream_socket_server('unix://' . $dupeSocket, $errno, $errstr);
+    if ($srv !== false) {
+        $a = @stream_socket_accept($srv, 5.0);
+        if ($a !== false) {
+            fgets($a);
+            file_put_contents($executionsFile, "x", FILE_APPEND);
+            fclose($a);
+        }
+        $b = @stream_socket_accept($srv, 2.0);
+        if ($b !== false) {
+            fgets($b);
+            file_put_contents($executionsFile, "x", FILE_APPEND);
+            fclose($b);
+        }
+        fclose($srv);
+    }
+    exit(0);
+}
+if ($pid === -1) {
+    echo "  skip: fork failed\n";
+} else {
+    for ($i = 0; $i < 100 && !file_exists($dupeSocket); $i++) {
+        usleep(20_000);
+    }
+    $lost = false;
+    try {
+        (new Client($dupeSocket, 2.0))->request('origin-a', 'POST', 'https://example.test/order', [], '{}');
+    } catch (ConnectionLost $e) {
+        $lost = true;
+    }
+    @posix_kill($pid, SIGTERM);
+    @pcntl_waitpid($pid, $status);
+    $executions = is_file($executionsFile) ? substr_count((string)file_get_contents($executionsFile), 'x') : 0;
+    check('a lost reply on a request is surfaced, not replayed', $lost && $executions === 1,
+        'lost=' . ($lost ? '1' : '0') . ' executions=' . $executions);
+    @unlink($dupeSocket);
+    @unlink($executionsFile);
 }
 
 echo "\n";

@@ -82,29 +82,37 @@ final class SessionGate
                 $live = $this->liveLeases($key, $now);
                 if (count($live) < $this->limit) {
                     $token = $this->newToken($key);
-                    $live[$token] = $now + $this->leaseSeconds;
+                    $live[$token] = [
+                        'expiry' => $now + $this->leaseSeconds,
+                        'pid' => getmypid(),
+                        'host' => (string)gethostname(),
+                    ];
                     $this->write($key, $live);
                     return $token;
                 }
 
-                // The soonest expiry is the longest this caller can have to
-                // wait: a live tunnel that is used will be released sooner.
-                $soonest = min($live);
-                $wait = $soonest - $now;
-                if ($now + max(0.0, $wait) > $deadline) {
+                // WAIT FOR A RELEASE, NOT ONLY FOR AN EXPIRY. A live tunnel is
+                // usually released long before its lease expires, so a short
+                // poll (<=4 lock cycles/s) turns "no slot right now" into a
+                // queue instead of an instant refusal. The deadline is the hard
+                // bound: past it, GateBusy is the honest answer.
+                $remaining = $deadline - $now;
+                if ($remaining <= 0.0) {
                     throw new GateBusy(sprintf(
-                        'session gate %s: %d of %d leases live, next expiry in %.1fs',
+                        'session gate %s: %d of %d leases live, no slot inside %.1fs',
                         $key,
                         count($live),
                         $this->limit,
-                        max(0.0, $wait),
+                        $this->waitSeconds,
                     ));
                 }
+                $soonest = min(array_column($live, 'expiry'));
+                $nap = min(max(0.05, $soonest - $now), $remaining, 0.25);
 
                 // Sleep outside the lock: other processes must be able to
                 // release while this one waits for its turn.
                 flock($lock, LOCK_UN);
-                ($this->sleep)(max(0.05, $wait));
+                ($this->sleep)($nap);
                 $this->waitForLock($lock, $key, $deadline);
             }
         } finally {
@@ -142,7 +150,11 @@ final class SessionGate
             if (!isset($live[$token])) {
                 return false;
             }
-            $live[$token] = ($this->now)() + $this->leaseSeconds;
+            $row = $live[$token];
+            $row['expiry'] = ($this->now)() + $this->leaseSeconds;
+            $row['pid'] = getmypid();
+            $row['host'] = (string)gethostname();
+            $live[$token] = $row;
             $this->write($key, $live);
             return true;
         } finally {
@@ -150,18 +162,23 @@ final class SessionGate
         }
     }
 
-    /** @return array{limit: int, live: int, free: int, leases: list<float>} */
+    /** @return array{limit: int, live: int, free: int, leases: list<float>, stale?: bool} */
     public function status(string $key = 'default'): array
     {
         $now = ($this->now)();
-        $lock = $this->lock($key, $now + self::LOCK_WAIT_SECONDS);
+        try {
+            $lock = $this->lock($key, $now + self::LOCK_WAIT_SECONDS);
+        } catch (GateBusy) {
+            // A diagnostic must not fail the data path or a stats call.
+            return ['limit' => $this->limit, 'live' => -1, 'free' => -1, 'leases' => [], 'stale' => true];
+        }
         try {
             $live = $this->liveLeases($key, $now);
             return [
                 'limit' => $this->limit,
                 'live' => count($live),
                 'free' => max(0, $this->limit - count($live)),
-                'leases' => array_values($live),
+                'leases' => array_values(array_column($live, 'expiry')),
             ];
         } finally {
             $this->unlock($lock);
@@ -169,24 +186,57 @@ final class SessionGate
     }
 
     /**
-     * Live leases only: expired entries are dropped here, so a crashed holder
-     * frees its slot on the next acquire instead of needing an operator.
+     * Live lease RECORDS only: expired entries dropped, dead same-host owners
+     * reaped immediately instead of waiting for the TTL.
      *
-     * @return array<string, float> token => expiry
+     * Records are returned whole ({expiry, pid, host} or a legacy bare expiry)
+     * so every write preserves the other holders' owner identity: collapsing
+     * them to floats would silently strip pid/host and disable dead-owner
+     * reaping for every lease written by another process.
+     *
+     * @return array<string, array{expiry: float, pid: int, host: string}>
      */
     private function liveLeases(string $key, float $now): array
     {
         $state = $this->read($key);
         $live = [];
-        foreach ($state as $token => $expiry) {
-            if (!is_string($token) || !is_float($expiry) && !is_int($expiry)) {
+        foreach ($state as $token => $record) {
+            if (!is_string($token) || $token === '') {
                 continue;
             }
-            if ((float)$expiry > $now) {
-                $live[$token] = (float)$expiry;
+            if (is_float($record) || is_int($record)) {
+                $exp = (float)$record;
+                if ($exp > $now) {
+                    $live[$token] = ['expiry' => $exp, 'pid' => 0, 'host' => ''];
+                }
+                continue;
+            }
+            if (!is_array($record) || !is_numeric($record['expiry'] ?? null)) {
+                continue;
+            }
+            $pid = (int)($record['pid'] ?? 0);
+            $host = (string)($record['host'] ?? '');
+            if ($pid > 0 && $host !== '' && $host === (string)gethostname() && !$this->pidAlive($pid)) {
+                continue; // owner is gone: reap now
+            }
+            $exp = (float)$record['expiry'];
+            if ($exp > $now) {
+                $live[$token] = ['expiry' => $exp, 'pid' => $pid, 'host' => $host];
             }
         }
         return $live;
+    }
+
+    private function pidAlive(int $pid): bool
+    {
+        if ($pid <= 0) {
+            return false;
+        }
+        if (function_exists('posix_kill')) {
+            return @posix_kill($pid, 0) || (function_exists('posix_get_last_error')
+                && posix_get_last_error() === 1); // EPERM: alive, another user
+        }
+        return is_dir('/proc/' . $pid);
     }
 
     private function newToken(string $key): string
@@ -194,7 +244,10 @@ final class SessionGate
         return $key . '-' . bin2hex(random_bytes(8));
     }
 
-    /** @return array<string, float> */
+    /**
+     * @return array<string, float>
+     * @throws EgressException when the state exists but cannot be trusted
+     */
     private function read(string $key): array
     {
         $path = $this->path($key);
@@ -202,11 +255,20 @@ final class SessionGate
             return [];
         }
         $raw = @file_get_contents($path);
-        if ($raw === false || $raw === '') {
-            return [];
+        // A state file that cannot be read is NOT an empty fleet: treating it
+        // as empty forgets every live lease and admits past the cap. Fail
+        // closed - a corrupt gate is an operator problem, not a free slot.
+        if ($raw === false) {
+            throw new EgressException("cannot read session gate {$path}");
+        }
+        if ($raw === '') {
+            throw new EgressException("session gate {$path} is empty (torn write?)");
         }
         $decoded = json_decode($raw, true);
-        return is_array($decoded) ? $decoded : [];
+        if (!is_array($decoded)) {
+            throw new EgressException("session gate {$path} is not a lease map");
+        }
+        return $decoded;
     }
 
     /** @param array<string, float> $leases */
@@ -235,9 +297,14 @@ final class SessionGate
 
     private function slug(string $key): string
     {
-        // A readable prefix plus a hash: "a/b" and "a-b" must not share state.
-        return 'sessions-' . preg_replace('/[^A-Za-z0-9_.-]/', '_', $key)
-            . '-' . substr(hash('sha256', $key), 0, 8);
+        $clean = preg_replace('/[^A-Za-z0-9_.-]/', '_', $key);
+        // A clean key keeps its historical filename (a rolling deploy must not
+        // split one fleet into two); only a key that had to be mangled gets the
+        // hash suffix, so "a/b" and "a-b" cannot share state.
+        if ($clean === $key) {
+            return 'sessions-' . $key;
+        }
+        return 'sessions-' . $clean . '-' . substr(hash('sha256', $key), 0, 8);
     }
 
     private function path(string $key): string
