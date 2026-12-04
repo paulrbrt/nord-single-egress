@@ -98,6 +98,22 @@ echo $response->status, ' ', $response->body;
 Nothing in that snippet opens a connection to the VPN, so nothing in it can
 spend a login.
 
+## The server list maintains itself
+
+A hand-written exit list rots, and an operator cannot tell a dead host from a
+busy one. `ServerCatalog` derives the list from the provider's API instead:
+one cached fetch per TTL, ETag + gzip (kilobytes, not tens of megabytes), the
+last good snapshot served when the API fails, single-flight so a fleet of
+processes fetches once.
+
+`RotationLedger` decides what to do with it: each exit has a state, the evidence
+that moved it, a cooldown and a score. It rotates only on proof (a sustained
+shed window, repeated transport deaths), never on a credential refusal - a 407
+is a stop signal for the whole credential, and rotating a throttled credential
+across more hosts only lengthens the penalty - and it meters the fleet's logins
+and distinct servers per hour, because the provider meters authenticated
+sessions per credential.
+
 ## The rules it encodes
 
 1. **A login is spent only when a tunnel is actually needed.** There is no

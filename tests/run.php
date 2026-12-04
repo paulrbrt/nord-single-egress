@@ -40,6 +40,8 @@ use NordSingleEgress\LoginGate;
 use NordSingleEgress\Manager;
 use NordSingleEgress\Protocol;
 use NordSingleEgress\Response;
+use NordSingleEgress\RotationLedger;
+use NordSingleEgress\ServerCatalog;
 use NordSingleEgress\Server;
 use NordSingleEgress\SessionGate;
 use NordSingleEgress\Tests\FakeTransport;
@@ -1005,6 +1007,132 @@ if ($pid === -1) {
     @unlink($dupeSocket);
     @unlink($executionsFile);
 }
+
+echo "catalog: provider list fetched, filtered, cached and never lost\n";
+$cdir = tmp_dir();
+$calls = [];
+$fakeFetch = static function (string $url, ?string $etag, int $timeout) use (&$calls): array {
+    $calls[] = [$url, $etag];
+    return [200, (string)json_encode([
+        ['hostname' => 'uk2044.nordvpn.com', 'status' => 'online', 'load' => 20],
+        ['hostname' => 'uk2110.nordvpn.com', 'status' => 'online', 'load' => 35],
+        ['hostname' => 'us8348.nordvpn.com', 'status' => 'offline', 'load' => 0],
+        ['hostname' => '', 'status' => 'online'],
+    ]), '"abc123"'];
+};
+$catalog = new ServerCatalog(
+    'https://api.example.test/servers',
+    $cdir . '/catalog.json',
+    3600,
+    ['filters[servers_technologies][identifier]' => 'proxy_ssl', 'fields[hostname]' => 'hostname'],
+    $fakeFetch
+);
+$first = $catalog->servers();
+check('catalog: parses the provider rows', count($first['rows']) === 3, (string)count($first['rows']));
+check('catalog: keeps the status it was given',
+    $first['rows']['us8348.nordvpn.com']['status'] === 'offline');
+check('catalog: drops rows with no hostname', !isset($first['rows']['']));
+check('catalog: sends the filter and the field selection',
+    str_contains($calls[0][0], 'proxy_ssl') && str_contains($calls[0][0], 'fields%5Bhostname%5D'));
+check('catalog: writes a digest of the list', $first['digest'] !== '');
+$second = $catalog->servers();
+check('catalog: a fresh cache costs no fetch', count($calls) === 1, (string)count($calls));
+
+$failing = new ServerCatalog(
+    'https://api.example.test/servers',
+    $cdir . '/catalog.json',
+    1,
+    [],
+    static fn(string $url, ?string $etag, int $t): array => [503, '', '']
+);
+sleep(1);
+$kept = $failing->servers();
+check('catalog: a failed fetch keeps the last good list', count($kept['rows']) === 3);
+check('catalog: a failed fetch is marked stale', $kept['stale'] === true);
+
+$retag = new ServerCatalog(
+    'https://api.example.test/servers',
+    $cdir . '/catalog-304.json',
+    1,
+    [],
+    static fn(string $url, ?string $etag, int $t): array => $etag === 'v1' ? [304, '', 'v1'] : [200, (string)json_encode([['hostname' => 'uk1.nordvpn.com', 'status' => 'online']]), 'v1']
+);
+$retag->servers();
+sleep(1);
+$again = $retag->servers();
+check('catalog: an unchanged list is accepted with a 304', count($again['rows']) >= 1);
+
+echo "rotation ledger: evidence rotates, refusal does not\n";
+$ldir = tmp_dir();
+$rclock = 1_000_000.0;
+$ledger = new RotationLedger(
+    $ldir . '/rotation.json',
+    5, 600, 300, 600, 6, 10,
+    static function () use (&$rclock): float { return $rclock; }
+);
+$ledger->markVerified('e1', true);
+$ledger->markServing('e1', true);
+check('ledger: a verified exit is serving', $ledger->stateOf('e1') === RotationLedger::SERVING);
+check('ledger: it is usable', $ledger->usable('e1'));
+
+// four sheds are not enough, the fifth cools it
+for ($i = 0; $i < 4; $i++) {
+    $ledger->record('e1', RotationLedger::SHED);
+}
+check('ledger: four sheds keep it serving', $ledger->stateOf('e1') === RotationLedger::SERVING);
+$ledger->record('e1', RotationLedger::SHED);
+check('ledger: the fifth shed cools it', $ledger->stateOf('e1') === RotationLedger::COOLING);
+check('ledger: a cooling exit is not usable', !$ledger->usable('e1'));
+
+// a credential refusal changes nothing about the exit
+$before = $ledger->stateOf('e1');
+$ledger->record('e1', RotationLedger::AUTH);
+check('ledger: a 407 never rotates or cools an exit', $ledger->stateOf('e1') === $before);
+
+// cooldown expiry is not enough: evidence is needed
+$rclock += 601.0;
+check('ledger: after cooldown it is still not usable without a probe', !$ledger->usable('e1'));
+$ledger->markVerified('e1', true);
+check('ledger: a successful probe makes it warm', $ledger->usable('e1'));
+
+// transport strikes
+$ledger->markVerified('e2', true);
+$ledger->markServing('e2');
+for ($i = 0; $i < 2; $i++) {
+    $ledger->record('e2', RotationLedger::TRANSPORT);
+}
+check('ledger: two transport failures keep it', $ledger->stateOf('e2') === RotationLedger::SERVING);
+$ledger->record('e2', RotationLedger::TRANSPORT);
+check('ledger: the third cools it', $ledger->stateOf('e2') === RotationLedger::COOLING);
+
+// login budget
+$fresh = new RotationLedger(
+    $ldir . '/budget.json',
+    5, 600, 300, 600, 6, 10,
+    static function () use (&$rclock): float { return $rclock; }
+);
+$allowed = 0;
+for ($i = 0; $i < 8; $i++) {
+    if ($fresh->mayLogin()) {
+        $fresh->noteLogin();
+        $allowed++;
+    }
+    $rclock += 3.1;
+}
+check('ledger: the login budget caps a burst at five per minute', $allowed === 5, (string)$allowed);
+
+// persistence: a new object sees the old state
+$reloaded = new RotationLedger(
+    $ldir . '/rotation.json',
+    5, 600, 300, 600, 6, 10,
+    static function () use (&$rclock): float { return $rclock; }
+);
+check('ledger: state survives a restart', $reloaded->stateOf('e1') === RotationLedger::WARM);
+
+// replacement choice never picks a serving exit
+$ledger->markVerified('e3', true);
+$pick = $ledger->chooseReplacement(['e1', 'e3'], ['e1']);
+check('ledger: the replacement is not already serving', $pick === 'e3', (string)$pick);
 
 echo "\n";
 if ($failed === 0) {

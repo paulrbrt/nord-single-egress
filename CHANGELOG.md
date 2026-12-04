@@ -4,6 +4,35 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-04
+
+### Added
+
+- **`ServerCatalog`: the server list is fetched, not maintained.** One cached
+  fetch per TTL (default an hour) from the provider's API with an ETag and
+  gzip, so the whole list costs kilobytes instead of tens of megabytes
+  (measured: 31 KB and 0.7 s filtered, against 23 MB unfiltered). A failed
+  fetch serves the last good snapshot and marks it stale - the egress layer
+  never loses its list to an API hiccup - and a 304 keeps the cached rows.
+  Single-flight via flock, atomic write, injectable transport for offline
+  tests.
+- **`RotationLedger`: the rotation state machine with its anti-thrash rules.**
+  Per exit: state (candidate/verifying/warm/serving/cooling/retired), shed
+  window, transport strikes, cooldown, verification evidence and a decaying
+  score. It encodes what measurement proved: five sheds inside two minutes
+  cool an exit; three consecutive transport failures do too; a credential
+  refusal (407) never rotates or cools anything; an exit returns only on a
+  successful probe, never on a timer; the fleet may open at most five logins
+  per minute (three seconds apart) and rotate at most six times an hour
+  across at most ten distinct servers. State is persisted and shared across
+  processes so two workers cannot rotate twice.
+
+### Tests
+
+125 offline checks (was 103): catalog parsing, filtering, caching, 304 and
+stale-on-failure; ledger shed/transport/auth semantics, login budget,
+persistence and replacement choice.
+
 ## [0.4.1] - 2026-12-03
 
 ### Fixed (regressions and over-claims found by the post-release audit)
