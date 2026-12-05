@@ -29,6 +29,7 @@ spl_autoload_register(static function (string $class) use ($root): void {
 });
 
 use NordSingleEgress\AlreadyServed;
+use NordSingleEgress\AuthPenalty;
 use NordSingleEgress\Client;
 use NordSingleEgress\Config;
 use NordSingleEgress\ConnectionLost;
@@ -1133,6 +1134,96 @@ check('ledger: state survives a restart', $reloaded->stateOf('e1') === RotationL
 $ledger->markVerified('e3', true);
 $pick = $ledger->chooseReplacement(['e1', 'e3'], ['e1']);
 check('ledger: the replacement is not already serving', $pick === 'e3', (string)$pick);
+
+echo "auth penalty: one refusal rests an exit, a cluster rests the credential\n";
+$adir = tmp_dir();
+$aclock = 1_000_000.0;
+$mkPenalty = static function (int $clusterN = 3) use ($adir, &$aclock): AuthPenalty {
+    return new AuthPenalty(
+        $adir . '/auth-penalty.json',
+        60,
+        $clusterN,
+        60,
+        60,
+        300,
+        static function () use (&$aclock): float { return $aclock; }
+    );
+};
+$p1 = $mkPenalty();
+$p1->recordRefusal('uk1');
+check('one 407 rests only that exit', $p1->exitResting('uk1'));
+check('another exit keeps serving after one 407', !$p1->exitResting('uk2'));
+check('one 407 writes NO credential window', !$p1->credentialResting(),
+    (string)$p1->penaltyUntil());
+check('the refusal names the exit in status', $p1->status()['exits_resting'] === 1,
+    (string)$p1->status()['exits_resting']);
+
+// The exit rest ends by time.
+$aclock += 61.0;
+check('an exit rest ends after its window', !$mkPenalty()->exitResting('uk1'));
+
+// A cluster of DISTINCT exits inside the window arms the credential.
+$p2 = $mkPenalty();
+$p2->recordRefusal('uk1');
+$p2->recordRefusal('uk2');
+check('two distinct exits do not rest the credential', !$p2->credentialResting());
+$p2->recordRefusal('uk3');
+check('three distinct exits rest the credential', $p2->credentialResting(),
+    (string)$p2->penaltyUntil());
+$until = $p2->penaltyUntil();
+check('the first credential window is 60 s', $until - (int)$aclock === 60,
+    (string)($until - (int)$aclock));
+
+// The same exit refusing repeatedly never counts as a cluster.
+$aclock += 400.0;
+$p3 = $mkPenalty();
+for ($i = 0; $i < 5; $i++) {
+    $p3->recordRefusal('uk9');
+    $aclock += 1.0;
+}
+check('one exit refusing five times is still one exit', !$p3->credentialResting());
+
+// A fresh cluster after the window doubles, then caps.
+$aclock += 10.0;
+$p4 = $mkPenalty();
+foreach (['uk1', 'uk2', 'uk3'] as $x) {
+    $p4->recordRefusal($x);
+}
+check('repeat cluster doubles the window', $p4->penaltyUntil() - (int)$aclock === 120,
+    (string)($p4->penaltyUntil() - (int)$aclock));
+// 60 -> 120 -> 240 -> 300 (capped): each fresh episode needs a new clock far
+// enough past the memory window to start a fresh escalation step.
+$aclock += 400.0;
+$p5 = $mkPenalty();
+foreach (['uk1', 'uk2', 'uk3'] as $x) {
+    $p5->recordRefusal($x);
+}
+check('the next fresh cluster doubles again', $p5->penaltyUntil() - (int)$aclock === 240,
+    (string)($p5->penaltyUntil() - (int)$aclock));
+$aclock += 400.0;
+$p5b = $mkPenalty();
+foreach (['uk1', 'uk2', 'uk3'] as $x) {
+    $p5b->recordRefusal($x);
+}
+check('the window caps at 300 s', $p5b->penaltyUntil() - (int)$aclock === 300,
+    (string)($p5b->penaltyUntil() - (int)$aclock));
+
+// Refusals outside the cluster window do not add up.
+$aclock += 5000.0;
+$p6 = $mkPenalty();
+$p6->recordRefusal('uk1');
+$aclock += 120.0;
+$p6->recordRefusal('uk2');
+$aclock += 120.0;
+$p6->recordRefusal('uk3');
+check('refusals spread out are not a cluster', !$p6->credentialResting());
+
+// A success clears that exit's rest and never arms anything.
+$aclock += 500.0;
+$p7 = $mkPenalty();
+$p7->recordRefusal('uk1');
+$p7->recordSuccess('uk1');
+check('a success clears the exit rest', !$p7->exitResting('uk1'));
 
 echo "\n";
 if ($failed === 0) {

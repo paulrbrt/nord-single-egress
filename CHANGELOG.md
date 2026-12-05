@@ -4,6 +4,27 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-05
+
+### Added
+
+- **`AuthPenalty`: what a refused proxy login actually means.** A 407 follows the
+  EXIT far more often than the account - measured from one client in one second:
+  one exit answered a normal request while another answered 407. Treating every
+  refusal as account-wide parked the whole fleet behind one exit's problem, and
+  the parked fleet looked exactly like a provider outage while nothing left the
+  machine. The class keeps the two decisions apart: one refused exit rests for
+  `exitRestSeconds` while every other exit keeps serving, and only a CLUSTER of
+  distinct exits refusing inside a short window rests the credential, with an
+  adaptive window (base, doubled per fresh episode, capped). State is one locked
+  JSON file shared by independent processes; the clock is injectable for tests.
+
+### Tests
+
+139 offline checks (was 125): exit rest vs credential rest, the cluster rule,
+repeat refusals from one exit never forming a cluster, the escalation ladder and
+its cap, spread-out refusals not counting, and a success clearing the exit rest.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

@@ -114,6 +114,15 @@ across more hosts only lengthens the penalty - and it meters the fleet's logins
 and distinct servers per hour, because the provider meters authenticated
 sessions per credential.
 
+## A refused login is an exit fact, not an account fact
+
+`AuthPenalty` answers the question most proxy clients get wrong: a 407 follows
+the EXIT more often than the credential (measured: one client, one second, one
+exit serving while another refused). So one refusal rests one exit, and only a
+cluster of distinct exits refusing inside a window rests the credential, with an
+adaptive, capped window. Parking the whole fleet on a single exit's refusal is
+how a client manufactures its own outage.
+
 ## The rules it encodes
 
 1. **A login is spent only when a tunnel is actually needed.** There is no
