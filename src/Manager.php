@@ -70,13 +70,24 @@ final class Manager
             // FAIL FAST at the cap: this manager is called from a
             // single-threaded server, so a multi-second gate wait would freeze
             // every other client. One evict-and-retry is the only queue; the
-            // caller decides whether to retry later.
-            $this->sessionGate = new SessionGate(
-                $this->config->stateDir,
-                $this->config->maxConcurrentSessions,
-                $this->config->sessionLeaseSeconds,
-                0,
-            );
+            // caller decides whether to retry later. A gate that cannot be
+            // built fails construction loudly: a cap silently off is not a
+            // degraded mode, it is an unbounded tunnel owner.
+            try {
+                $this->sessionGate = new SessionGate(
+                    $this->config->stateDir,
+                    $this->config->maxConcurrentSessions,
+                    $this->config->sessionLeaseSeconds,
+                    0,
+                );
+            } catch (\Throwable $e) {
+                throw new EgressException(
+                    'session gate required by maxConcurrentSessions could not be built: '
+                    . $e->getMessage(),
+                    0,
+                    $e,
+                );
+            }
         }
         $this->factory = $factory !== null
             ? \Closure::fromCallable($factory)
@@ -106,7 +117,7 @@ final class Manager
         $last = null;
         // ONLY IDEMPOTENT METHODS MAY BE REPLAYED. A POST that reached the
         // origin and lost its reply looks identical to one that never arrived,
-        // and re-sending a money action is how one ticket becomes two.
+        // and re-sending it can apply the same action twice.
         $method = strtoupper($method);
         $attempts = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true) ? 3 : 1;
         for ($attempt = 1; $attempt <= $attempts; $attempt++) {

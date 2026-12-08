@@ -27,6 +27,7 @@ final class Protocol
      * the failure is named here instead of surfacing as a malformed reply.
      *
      * @param resource $stream
+     * @param int $maxBytes line cap in bytes (default MAX_LINE_BYTES)
      * @throws ConnectionLost when the peer closes before a newline
      * @throws EgressException when the line exceeds the cap
      */

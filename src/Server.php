@@ -403,7 +403,7 @@ final class Server
             'request' => $this->doRequest($args),
             'stats' => $this->manager->stats(),
             // A handoff closes every tunnel: keeping the socket would leave
-            // the lane served by a cold process and block the successor with
+            // the socket served by a cold process and block the successor with
             // AlreadyServed. The reply is written first, then the loop stops.
             'handoff' => $this->handoffAndStop(),
             'rotate' => [
@@ -421,10 +421,6 @@ final class Server
         };
     }
 
-    /**
-     * @param array<string, mixed> $args
-     * @return array<string, mixed>
-     */
     /**
      * Close every tunnel, report the warm-up cost, then let the loop exit so a
      * successor can bind the socket.

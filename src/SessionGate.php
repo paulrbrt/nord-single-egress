@@ -56,6 +56,19 @@ final class SessionGate
         if ($waitSeconds < 0) {
             throw new \InvalidArgumentException('waitSeconds must be >= 0');
         }
+        // Validate the state directory now, not on first use: a gate that
+        // cannot create or write its directory must fail construction, so a
+        // required cap can never silently degrade to "no gate".
+        $dir = rtrim($stateDir, '/');
+        if ($dir === '') {
+            throw new \InvalidArgumentException('stateDir must not be empty');
+        }
+        if (!is_dir($dir) && !@mkdir($dir, 0770, true) && !is_dir($dir)) {
+            throw new EgressException("session gate: cannot create {$dir}");
+        }
+        if (!is_writable($dir)) {
+            throw new EgressException("session gate: {$dir} is not writable");
+        }
         $this->now = $now ?? static fn (): float => microtime(true);
         $this->sleep = $sleep ?? static function (float $seconds): void {
             if ($seconds > 0) {

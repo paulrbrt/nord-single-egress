@@ -53,7 +53,7 @@ final class Config
         if ($paths === []) {
             throw new \InvalidArgumentException('at least one exit path is required');
         }
-        if ($loginGateKey === '') {
+        if (trim($loginGateKey) === '') {
             throw new \InvalidArgumentException('loginGateKey must not be empty');
         }
         // 0 = this provider does not rate-limit logins (measured on NordVPN:
@@ -70,9 +70,6 @@ final class Config
         }
         if ($maxConcurrentSessions < 0) {
             throw new \InvalidArgumentException('maxConcurrentSessions must be >= 0 (0 = no gate)');
-        }
-        if ($sessionLeaseSeconds < 1) {
-            throw new \InvalidArgumentException('sessionLeaseSeconds must be >= 1');
         }
         if ($sessionLeaseSeconds < 3) {
             throw new \InvalidArgumentException(

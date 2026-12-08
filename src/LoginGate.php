@@ -131,8 +131,18 @@ final class LoginGate
         if (!is_file($path)) {
             return [];
         }
-        $raw = json_decode((string)@file_get_contents($path), true);
-        $stamps = is_array($raw['stamps'] ?? null) ? $raw['stamps'] : [];
+        $bytes = @file_get_contents($path);
+        if ($bytes === false) {
+            throw new EgressException("login gate: cannot read {$path}");
+        }
+        if (trim($bytes) === '') {
+            throw new EgressException("login gate: {$path} is empty (torn write?)");
+        }
+        $raw = json_decode($bytes, true);
+        if (!is_array($raw) || !is_array($raw['stamps'] ?? null)) {
+            throw new EgressException("login gate: {$path} is not valid login state");
+        }
+        $stamps = $raw['stamps'];
         $out = [];
         foreach ($stamps as $stamp) {
             if (is_numeric($stamp) && (float)$stamp > $now - $this->windowSeconds) {
@@ -148,11 +158,15 @@ final class LoginGate
         $path = $this->statePath($key);
         $this->ensureDir();
         $tmp = $path . '.' . getmypid() . '.tmp';
-        $ok = @file_put_contents($tmp, json_encode(['stamps' => $stamps], JSON_THROW_ON_ERROR))
-            && @rename($tmp, $path);
+        $payload = (string)json_encode(['stamps' => $stamps], JSON_THROW_ON_ERROR);
+        $ok = @file_put_contents($tmp, $payload) === strlen($payload);
+        if ($ok) {
+            @chmod($tmp, 0600);
+            $ok = @rename($tmp, $path);
+        }
         if (!$ok) {
             @unlink($tmp);
-            throw new \RuntimeException("login gate {$key}: cannot write {$path}");
+            throw new EgressException("login gate {$key}: cannot write {$path}");
         }
     }
 

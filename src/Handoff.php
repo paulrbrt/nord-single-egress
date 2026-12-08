@@ -8,7 +8,7 @@ namespace NordSingleEgress;
  * The declared cost of moving the egress to a successor process.
  *
  * A handoff is not free: the successor must re-login each warm origin, one
- * login per window, so the lane is degraded for `warmupSeconds`. Writing that
+ * login per window, so the egress path is degraded for `warmupSeconds`. Writing that
  * down before the swap is what makes a recycle a known cost instead of a
  * mystery outage.
  */

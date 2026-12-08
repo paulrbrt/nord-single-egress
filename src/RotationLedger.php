@@ -80,6 +80,8 @@ final class RotationLedger
     private ?float $lastRotationAt = null;
     private ?float $lastLoginAt = null;
     private ?string $pinned = null;
+    /** @var array<string, list<float>> per-exit claim stamps inside the window */
+    private array $claims = [];
 
     public function __construct(
         private readonly string $stateFile = '',
@@ -131,94 +133,95 @@ final class RotationLedger
      */
     public function record(string $id, string $kind): void
     {
-        if ($id === '') {
-            return;
-        }
-        $now = $this->clock();
-        $row = $this->row($id);
-        if ($kind === self::OK) {
-            $row['last_ok'] = $now;
-            $row['ok_streak'] = (int)$row['ok_streak'] + 1;
-            $row['strikes'] = 0;
-            $row['sheds'] = 0;
-            $row['score'] = min(1.0, (float)$row['score'] * 0.9 + 0.1);
-            if ($row['state'] === self::COOLING && $row['ok_streak'] >= self::RECOVER_OK) {
-                $row['state'] = self::WARM;
-                $row['since'] = $now;
-                $row['rehabs'] = 0;
+        $this->transact(function () use ($id, $kind): void {
+            if ($id === '') {
+                return;
             }
-            $this->exits[$id] = $row;
-            $this->save();
-            return;
-        }
-        if ($kind === self::AUTH) {
-            // Deliberately no state change: the credential is the subject.
-            $row['last_fail'] = $now;
-            $this->exits[$id] = $row;
-            $this->save();
-            return;
-        }
-        $row['last_fail'] = $now;
-        $row['ok_streak'] = 0;
-        $row['score'] = max(0.0, (float)$row['score'] * 0.9);
-        if ($kind === self::SHED) {
-            if ($now - (float)$row['shed_window'] > self::SHED_WINDOW_S) {
-                $row['shed_window'] = $now;
-                $row['sheds'] = 0;
-            }
-            $row['sheds'] = (int)$row['sheds'] + 1;
-            if ($row['sheds'] >= $this->shedLines) {
-                $row['state'] = self::COOLING;
-                $row['since'] = $now;
-                $row['cooldown_until'] = $now + $this->cooldownS;
-                $row['sheds'] = 0;
-            }
-        } else { // transport
-            $row['strikes'] = (int)$row['strikes'] + 1;
-            if ($row['strikes'] >= self::TRANSPORT_STRIKES) {
-                $row['state'] = self::COOLING;
-                $row['since'] = $now;
-                $row['cooldown_until'] = $now + $this->cooldownS;
+            $now = $this->clock();
+            $row = $this->row($id);
+            if ($kind === self::OK) {
+                $row['last_ok'] = $now;
+                $row['ok_streak'] = (int)$row['ok_streak'] + 1;
                 $row['strikes'] = 0;
+                $row['sheds'] = 0;
+                $row['score'] = min(1.0, (float)$row['score'] * 0.9 + 0.1);
+                if ($row['state'] === self::COOLING && $row['ok_streak'] >= self::RECOVER_OK) {
+                    $row['state'] = self::WARM;
+                    $row['since'] = $now;
+                    $row['rehabs'] = 0;
+                }
+                $this->exits[$id] = $row;
+                return;
             }
-        }
-        $this->exits[$id] = $row;
-        $this->save();
+            if ($kind === self::AUTH) {
+                // Deliberately no state change: the credential is the subject.
+                $row['last_fail'] = $now;
+                $this->exits[$id] = $row;
+                return;
+            }
+            $row['last_fail'] = $now;
+            $row['ok_streak'] = 0;
+            $row['score'] = max(0.0, (float)$row['score'] * 0.9);
+            if ($kind === self::SHED) {
+                if ($now - (float)$row['shed_window'] > self::SHED_WINDOW_S) {
+                    $row['shed_window'] = $now;
+                    $row['sheds'] = 0;
+                }
+                $row['sheds'] = (int)$row['sheds'] + 1;
+                if ($row['sheds'] >= $this->shedLines) {
+                    $row['state'] = self::COOLING;
+                    $row['since'] = $now;
+                    $row['cooldown_until'] = $now + $this->cooldownS;
+                    $row['sheds'] = 0;
+                }
+            } else { // transport
+                $row['strikes'] = (int)$row['strikes'] + 1;
+                if ($row['strikes'] >= self::TRANSPORT_STRIKES) {
+                    $row['state'] = self::COOLING;
+                    $row['since'] = $now;
+                    $row['cooldown_until'] = $now + $this->cooldownS;
+                    $row['strikes'] = 0;
+                }
+            }
+            $this->exits[$id] = $row;
+            });
     }
 
     /** A verification probe passed: the exit may be used. */
     public function markVerified(string $id, bool $ok): void
     {
-        $now = $this->clock();
-        $row = $this->row($id);
-        $row['verified_at'] = $ok ? $now : 0.0;
-        if ($ok) {
-            $row['state'] = self::WARM;
-            $row['since'] = $now;
-            $row['score'] = min(1.0, (float)$row['score'] + 0.2);
-            $row['rehabs'] = 0;
-        } elseif ($row['state'] === self::COOLING) {
-            $row['rehabs'] = (int)$row['rehabs'] + 1;
-            $row['cooldown_until'] = $now + $this->cooldownS;
-            if ((int)$row['rehabs'] >= self::REHABS_MAX) {
-                $row['state'] = self::RETIRED;
+        $this->transact(function () use ($id, $ok): void {
+            $now = $this->clock();
+            $row = $this->row($id);
+            $row['verified_at'] = $ok ? $now : 0.0;
+            if ($ok) {
+                $row['state'] = self::WARM;
                 $row['since'] = $now;
+                $row['score'] = min(1.0, (float)$row['score'] + 0.2);
+                $row['rehabs'] = 0;
+            } elseif ($row['state'] === self::COOLING) {
+                $row['rehabs'] = (int)$row['rehabs'] + 1;
+                $row['cooldown_until'] = $now + $this->cooldownS;
+                if ((int)$row['rehabs'] >= self::REHABS_MAX) {
+                    $row['state'] = self::RETIRED;
+                    $row['since'] = $now;
+                }
             }
-        }
-        $this->exits[$id] = $row;
-        $this->save();
+            $this->exits[$id] = $row;
+            });
     }
 
     public function markServing(string $id, bool $pinned = false): void
     {
-        $row = $this->row($id);
-        $row['state'] = self::SERVING;
-        $row['since'] = $this->clock();
-        $this->exits[$id] = $row;
-        if ($pinned) {
-            $this->pinned = $id;
-        }
-        $this->save();
+        $this->transact(function () use ($id, $pinned): void {
+            $row = $this->row($id);
+            $row['state'] = self::SERVING;
+            $row['since'] = $this->clock();
+            $this->exits[$id] = $row;
+            if ($pinned) {
+                $this->pinned = $id;
+            }
+            });
     }
 
     public function stateOf(string $id): string
@@ -268,10 +271,11 @@ final class RotationLedger
 
     public function noteLogin(): void
     {
-        $now = $this->clock();
-        $this->logins[] = $now;
-        $this->lastLoginAt = $now;
-        $this->save();
+        $this->transact(function (): void {
+            $now = $this->clock();
+            $this->logins[] = $now;
+            $this->lastLoginAt = $now;
+        });
     }
 
     /**
@@ -305,7 +309,7 @@ final class RotationLedger
     }
 
     /**
-     * Pick a replacement from candidates: verified, not serving, best score,
+     * Choose a replacement from candidates: verified, not serving, best score,
      * never a duplicate and never over the distinct-servers-per-hour budget.
      *
      * @param list<string> $candidates
@@ -346,36 +350,37 @@ final class RotationLedger
     /** Record a completed rotation (after the switch). */
     public function noteRotation(string $from, string $to, string $trigger, string $evidence = ''): void
     {
-        $now = $this->clock();
-        $this->rotations[] = $now;
-        $this->lastRotationAt = $now;
-        $this->log[] = [
-            'at' => $now,
-            'from' => $from,
-            'to' => $to,
-            'trigger' => $trigger,
-            'evidence' => $evidence,
-            'pid' => getmypid(),
-        ];
-        if (count($this->log) > 200) {
-            $this->log = array_slice($this->log, -200);
-        }
-        if ($from !== '') {
-            $row = $this->row($from);
-            $row['state'] = self::COOLING;
-            $row['since'] = $now;
-            $row['cooldown_until'] = $now + $this->cooldownS;
-            $row['sheds'] = 0;
-            $this->exits[$from] = $row;
-        }
-        if ($to !== '') {
-            $row = $this->row($to);
-            $row['state'] = self::SERVING;
-            $row['since'] = $now;
-            $this->exits[$to] = $row;
-            $this->pinned = $to;
-        }
-        $this->save();
+        $this->transact(function () use ($from, $to, $trigger, $evidence): void {
+            $now = $this->clock();
+            $this->rotations[] = $now;
+            $this->lastRotationAt = $now;
+            $this->log[] = [
+                'at' => $now,
+                'from' => $from,
+                'to' => $to,
+                'trigger' => $trigger,
+                'evidence' => $evidence,
+                'pid' => getmypid(),
+            ];
+            if (count($this->log) > 200) {
+                $this->log = array_slice($this->log, -200);
+            }
+            if ($from !== '') {
+                $row = $this->row($from);
+                $row['state'] = self::COOLING;
+                $row['since'] = $now;
+                $row['cooldown_until'] = $now + $this->cooldownS;
+                $row['sheds'] = 0;
+                $this->exits[$from] = $row;
+            }
+            if ($to !== '') {
+                $row = $this->row($to);
+                $row['state'] = self::SERVING;
+                $row['since'] = $now;
+                $this->exits[$to] = $row;
+                $this->pinned = $to;
+            }
+            });
     }
 
     public function pinned(): ?string
@@ -385,8 +390,100 @@ final class RotationLedger
 
     public function setPinned(string $id): void
     {
-        $this->pinned = $id;
-        $this->save();
+        $this->transact(function () use ($id): void {
+            $this->pinned = $id;
+        });
+    }
+
+
+    /**
+     * Claim the next exit for one request inside a rolling window.
+     *
+     * Returns the first candidate (in the caller's preference order) whose
+     * recorded use inside the window is below $perWindow, records this use,
+     * and persists atomically. When every candidate is at its ceiling the
+     * least-used candidate wins; an empty candidate list returns null. The
+     * claim is recorded BEFORE the caller uses the exit: a failed request
+     * still spent the address. State lives under its own 'claims' key so the
+     * rotation evidence above is untouched. A corrupt claim file fails
+     * closed like every other state file here.
+     *
+     * @param list<string> $ids candidate exit ids, in preference order
+     */
+    public function claimAny(array $ids, int $perWindow, int $windowS = 600): ?string
+    {
+        $ids = array_values(array_filter(array_map(
+            static fn($id): string => trim((string)$id),
+            $ids,
+        ), static fn(string $id): bool => $id !== ''));
+        if ($ids === []) {
+            return null;
+        }
+        $perWindow = max(0, $perWindow);
+        $windowS = max(1, $windowS);
+        $picked = null;
+        $this->transact(function () use ($ids, $perWindow, $windowS, &$picked): void {
+            $now = $this->clock();
+            $cut = $now - $windowS;
+            $claims = is_array($this->claims ?? null) ? $this->claims : [];
+            $counts = [];
+            foreach ($ids as $id) {
+                $live = [];
+                foreach ((array)($claims[$id] ?? []) as $ts) {
+                    if (is_numeric($ts) && (float)$ts > $cut) {
+                        $live[] = (float)$ts;
+                    }
+                }
+                $claims[$id] = $live;
+                $counts[$id] = count($live);
+            }
+            if ($perWindow > 0) {
+                foreach ($ids as $id) {
+                    if ($counts[$id] < $perWindow) {
+                        $picked = $id;
+                        break;
+                    }
+                }
+            }
+            if ($picked === null) {
+                $picked = $ids[0];
+                $bestN = PHP_INT_MAX;
+                foreach ($ids as $id) {
+                    if ($counts[$id] < $bestN) {
+                        $bestN = $counts[$id];
+                        $picked = $id;
+                    }
+                }
+            }
+            $claims[$picked][] = $now;
+            // Prune exits with no live stamps so the file cannot grow forever.
+            foreach ($claims as $id => $rows) {
+                $live = array_values(array_filter(
+                    (array)$rows,
+                    static fn($ts): bool => is_numeric($ts) && (float)$ts > $cut,
+                ));
+                if ($live === []) {
+                    unset($claims[$id]);
+                } else {
+                    $claims[$id] = $live;
+                }
+            }
+            $this->claims = $claims;
+        });
+        return $picked;
+    }
+
+    public function claimCount(string $id, int $windowS = 600): int
+    {
+        $now = $this->clock();
+        $cut = $now - max(1, $windowS);
+        $n = 0;
+        foreach ((array)($this->claims[$id] ?? []) as $ts) {
+            if (is_numeric($ts) && (float)$ts > $cut) {
+                $n++;
+            }
+        }
+        return $n;
     }
 
     /** @return array<string, mixed> a compact view for status/logs */
@@ -421,6 +518,7 @@ final class RotationLedger
             'exits' => $this->exits,
             'rotations' => $this->rotations,
             'logins' => $this->logins,
+            'claims' => $this->claims,
             'log' => $this->log,
             'pinned' => $this->pinned,
             'last_rotation_at' => $this->lastRotationAt,
@@ -435,6 +533,7 @@ final class RotationLedger
         $this->exits = is_array($state['exits'] ?? null) ? $state['exits'] : [];
         $this->rotations = is_array($state['rotations'] ?? null) ? array_values($state['rotations']) : [];
         $this->logins = is_array($state['logins'] ?? null) ? array_values($state['logins']) : [];
+        $this->claims = is_array($state['claims'] ?? null) ? $state['claims'] : [];
         $this->log = is_array($state['log'] ?? null) ? array_values($state['log']) : [];
         $this->pinned = isset($state['pinned']) ? (string)$state['pinned'] : null;
         $this->lastRotationAt = isset($state['last_rotation_at']) ? (float)$state['last_rotation_at'] : null;
@@ -443,31 +542,81 @@ final class RotationLedger
 
     private function load(): void
     {
+        if ($this->stateFile === '') {
+            return;
+        }
         if (!is_file($this->stateFile)) {
             return;
         }
         $raw = @file_get_contents($this->stateFile);
-        $data = is_string($raw) ? json_decode($raw, true) : null;
-        if (is_array($data)) {
-            $this->import($data);
+        if ($raw === false) {
+            throw new EgressException("rotation ledger: cannot read {$this->stateFile}");
+        }
+        if (trim($raw) === '') {
+            throw new EgressException("rotation ledger: {$this->stateFile} is empty (torn write?)");
+        }
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            throw new EgressException("rotation ledger: {$this->stateFile} is not valid JSON state");
+        }
+        $this->import($data);
+    }
+
+    /**
+     * Run one mutation under the ledger lock: reload, mutate, persist.
+     *
+     * Every public mutator goes through here so two processes cannot both
+     * decide from a stale snapshot and write over each other. The in-memory
+     * state is refreshed from disk first; a corrupt file fails closed.
+     *
+     * @param \Closure(): void $mutator
+     */
+    private function transact(\Closure $mutator): void
+    {
+        if ($this->stateFile === '') {
+            $mutator();
+            return;
+        }
+        $dir = dirname($this->stateFile);
+        if (!is_dir($dir) && !@mkdir($dir, 0770, true) && !is_dir($dir)) {
+            throw new EgressException("rotation ledger: cannot create {$dir}");
+        }
+        $lock = @fopen($this->stateFile . '.lock', 'c');
+        if (!is_resource($lock) || !@flock($lock, LOCK_EX)) {
+            if (is_resource($lock)) {
+                @fclose($lock);
+            }
+            throw new EgressException("rotation ledger: cannot lock {$this->stateFile}");
+        }
+        try {
+            $this->load();
+            $mutator();
+            $this->saveLocked();
+        } finally {
+            @flock($lock, LOCK_UN);
+            @fclose($lock);
         }
     }
 
-    private function save(): void
+    private function saveLocked(): void
     {
         if ($this->stateFile === '') {
             return;
         }
-        $dir = dirname($this->stateFile);
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0770, true);
-        }
         $tmp = $this->stateFile . '.tmp.' . getmypid();
-        $payload = (string)json_encode($this->export());
+        try {
+            $payload = (string)json_encode($this->export(), JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new EgressException('rotation ledger: cannot encode state: ' . $e->getMessage(), 0, $e);
+        }
         if (@file_put_contents($tmp, $payload) !== strlen($payload)) {
             @unlink($tmp);
-            return;
+            throw new EgressException("rotation ledger: cannot write {$this->stateFile}");
         }
-        @rename($tmp, $this->stateFile);
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $this->stateFile)) {
+            @unlink($tmp);
+            throw new EgressException("rotation ledger: cannot replace {$this->stateFile}");
+        }
     }
 }

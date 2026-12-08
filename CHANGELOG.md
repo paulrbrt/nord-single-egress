@@ -4,6 +4,59 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-08
+
+### Added
+
+- **`RotationLedger::claimAny()` / `claimCount()`: per-exit window claims.**
+  The caller hands the ledger its candidate exits in preference order and a
+  per-exit ceiling for a rolling window; the ledger returns the first
+  candidate still under its ceiling (or the least-used one when every
+  candidate is at its ceiling), records the use before the caller spends the
+  exit, and persists it atomically under the ledger lock. This is the
+  rotation-before-evidence counter consumers previously re-implemented
+  locally.
+
+### Fixed
+
+- **Corrupt state fails closed.** `AuthPenalty`, `LoginGate`,
+  `RotationLedger` and `ServerCatalog` now throw `EgressException` on an
+  unreadable, empty or malformed state file instead of reading it as empty.
+  A torn write must never silently un-rest a refused credential, forget
+  login stamps, drop rotation evidence, or empty the catalog.
+- **`RotationLedger` mutations are locked transactions.** `record()`,
+  `markVerified()`, `markServing()`, `noteLogin()`, `noteRotation()` and
+  `setPinned()` now reload under a file lock, mutate, and persist atomically,
+  so two processes cannot decide from stale snapshots and overwrite each
+  other. Persistence writes are checked byte-for-byte, `chmod 0600`, and
+  throw on failure instead of silently returning.
+- **`SessionGate` validates its state directory at construction.** A gate
+  whose directory cannot be created or written fails loudly when built
+  instead of on first use; `Manager`'s required-gate construction therefore
+  fails fast too, instead of silently degrading to an unbounded tunnel owner.
+- **`Config` refuses a blank-or-whitespace `loginGateKey`.** A key of
+  spaces only was accepted before and produced a state file no other
+  process could find by name.
+- **State files written by `LoginGate`, `AuthPenalty`, `RotationLedger` and
+  `ServerCatalog` are `chmod 0600`** on the temp file before the atomic
+  rename, so the visible file is never world-readable.
+
+### Changed
+
+- **Docs scrubbed to the standalone contract.** `docs/nord_proxy.md` carries
+  no consumer vocabulary and no paths into other projects; the worker example
+  uses this library's own `serve` entry point and a caller-owned `state_dir`.
+  The hosting stance is stated accurately: the library runs anywhere PHP runs
+  (shared hosting included, not shared hosting only), requires only `curl`
+  and `json`, and uses `posix`/`pcntl` opportunistically behind guards.
+
+### Tests
+
+155 offline checks (was 139): config boundary refusals, corrupt-state
+fail-closed reads for all four state files, per-exit window claims with
+ceiling/least-used/persistence/expiry behaviour, and a required session gate
+that cannot be built failing `Manager` construction.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

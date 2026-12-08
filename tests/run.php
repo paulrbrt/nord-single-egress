@@ -1225,6 +1225,130 @@ $p7->recordRefusal('uk1');
 $p7->recordSuccess('uk1');
 check('a success clears the exit rest', !$p7->exitResting('uk1'));
 
+
+echo "config: invalid gate keys and leases are refused at the boundary\n";
+try {
+    Config::fromArray([
+        'state_dir' => tmp_dir(),
+        'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080,
+                     'username' => 'u', 'password' => 'p']],
+        'login_gate_key' => '  ',
+    ]);
+    check('config: a blank login gate key is refused', false);
+} catch (\InvalidArgumentException) {
+    check('config: a blank login gate key is refused', true);
+}
+try {
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 0, 60, 8, 2700, 300, null, 'credential', 2, 2);
+    check('config: a lease shorter than the heartbeat floor is refused', false);
+} catch (\InvalidArgumentException) {
+    check('config: a lease shorter than the heartbeat floor is refused', true);
+}
+
+echo "state files: corrupt state fails closed, never reads as empty\n";
+$corruptDir = tmp_dir();
+file_put_contents($corruptDir . '/auth-penalty.json', '{not json');
+$corruptPenalty = new AuthPenalty($corruptDir . '/auth-penalty.json', 60, 3);
+try {
+    $corruptPenalty->recordRefusal('uk1');
+    check('auth penalty: corrupt state fails closed', false);
+} catch (EgressException) {
+    check('auth penalty: corrupt state fails closed', true);
+}
+try {
+    $corruptPenalty->exitResting('uk1');
+    check('auth penalty: a corrupt read fails closed', false);
+} catch (EgressException) {
+    check('auth penalty: a corrupt read fails closed', true);
+}
+
+file_put_contents($corruptDir . '/login-gate-credential.json', '{not json');
+$corruptLogin = new LoginGate($corruptDir, 1, 60, 1);
+try {
+    $corruptLogin->acquire('credential');
+    check('login gate: corrupt state fails closed', false);
+} catch (EgressException) {
+    check('login gate: corrupt state fails closed', true);
+}
+
+$corruptLedger = new RotationLedger($corruptDir . '/rotation.json');
+$corruptLedger->record('e1', RotationLedger::SHED);
+file_put_contents($corruptDir . '/rotation.json', '{not json');
+try {
+    $reloaded = new RotationLedger($corruptDir . '/rotation.json');
+    check('rotation ledger: corrupt state fails closed', false);
+} catch (EgressException) {
+    check('rotation ledger: corrupt state fails closed', true);
+}
+
+$corruptCatalog = new ServerCatalog(
+    'https://api.example.test/servers',
+    $corruptDir . '/catalog.json',
+    3600,
+    [],
+    static fn(string $url, ?string $etag, int $t): array => [200, '[]', ''],
+);
+file_put_contents($corruptDir . '/catalog.json', '{not json');
+try {
+    $corruptCatalog->servers();
+    check('catalog: corrupt cache fails closed', false);
+} catch (EgressException) {
+    check('catalog: corrupt cache fails closed', true);
+}
+
+echo "rotation ledger: per-exit window claims\n";
+$claimDir = tmp_dir();
+$claimClock = 2_000_000_000.0;
+$claims = new RotationLedger(
+    $claimDir . '/claims.json',
+    5, 600, 300, 600, 6, 10,
+    static function () use (&$claimClock): float { return $claimClock; }
+);
+check('claims: the first candidate under its ceiling wins',
+    $claims->claimAny(['e1', 'e2'], 2, 600) === 'e1');
+check('claims: still under the ceiling keeps the same exit',
+    $claims->claimAny(['e1', 'e2'], 2, 600) === 'e1');
+check('claims: at the ceiling the next candidate wins',
+    $claims->claimAny(['e1', 'e2'], 2, 600) === 'e2');
+check('claims: counts are recorded per exit',
+    $claims->claimCount('e1', 600) === 2 && $claims->claimCount('e2', 600) === 1);
+$reloadedClaims = new RotationLedger(
+    $claimDir . '/claims.json',
+    5, 600, 300, 600, 6, 10,
+    static function () use (&$claimClock): float { return $claimClock; }
+);
+check('claims: state survives a restart',
+    $reloadedClaims->claimCount('e1', 600) === 2);
+check('claims: an empty candidate list claims nothing',
+    $reloadedClaims->claimAny([], 2, 600) === null);
+$claimClock += 601.0;
+check('claims: stamps outside the window no longer count',
+    $reloadedClaims->claimCount('e1', 600) === 0);
+
+echo "manager: a required session gate that cannot be built fails construction\n";
+$brokenBase = tmp_dir();
+file_put_contents($brokenBase . '/blocked', 'x'); // a file where a directory is needed
+$brokenDir = $brokenBase . '/blocked/state';
+try {
+    new Manager(
+        config([path('a1')], $brokenDir, ['login_limit' => 0, 'max_concurrent_sessions' => 2, 'session_lease_seconds' => 60]),
+        new LoginGate($brokenDir, 1, 60),
+        static fn (): FakeTransport => new FakeTransport(),
+    );
+    check('manager: an unbuildable required session gate fails loudly', false);
+} catch (EgressException) {
+    check('manager: an unbuildable required session gate fails loudly', true);
+}
+
+echo "source: no consumer vocabulary in the shipped classes\n";
+$vocabHits = [];
+foreach (glob(__DIR__ . '/../src/*.php') as $srcFile) {
+    if (preg_match('/\b(betting|sportybet|sofascore|flashscore|sopascore|unifiedbook|work_as_client|ubm_data)\b/i', (string)file_get_contents($srcFile))) {
+        $vocabHits[] = basename($srcFile);
+    }
+}
+check('source: shipped classes carry no consumer vocabulary', $vocabHits === [], implode(',', $vocabHits));
+
 echo "\n";
 if ($failed === 0) {
     echo "PASS: {$passed} checks\n";

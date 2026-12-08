@@ -23,7 +23,7 @@ Those two things are why this document exists rather than a one-line note: what 
 
 ## The one rule: behave like one phone
 
-A phone running the Nord app or the browser extension holds one server, keeps its connections open, reuses them for every request, and answers the proxy's login challenge on the connections it already has. It does not pick a new server per request, does not open a fresh authenticated session per request, and does not react to a refused login by trying the same login on ten more servers.
+A phone running the Nord app or the browser extension holds one server, keeps its connections open, reuses them for every request, and answers the proxy's login challenge on the connections it already has. It does not choose a new server per request, does not open a fresh authenticated session per request, and does not react to a refused login by trying the same login on ten more servers.
 
 The shape is measurable: measured on `uk2561.proxy.nordvpn.com:89` and `stockholm.se.socks.nordhold.net:1080` with curl's own `CURLINFO_NUM_CONNECTS` counter. Six parallel requests to one origin, one process:
 
@@ -37,7 +37,7 @@ The third row is a phone. The second row looks like a pooled client and still op
 
 Build every client that way:
 
-1. **Pin one server.** Choose a server once, verify it (see Choosing a server), write it into configuration, and start every workload on it. Keep a short ordered failover list behind it for genuine failures. Do not re-pick, re-sort, or re-randomize per request or per call.
+1. **Pin one server.** Choose a server once, verify it (see Choosing a server), write it into configuration, and start every workload on it. Keep a short ordered failover list behind it for genuine failures. Do not re-choose, re-sort, or re-randomize per request or per call.
 
    The chosen *server* is an address, not a hostname. Nord hostnames are DNS records with short TTLs and can resolve to different addresses over time. Resolve the hostname once, verify the exit through a tunnel, then pin that IPv4 for the whole workload (`CURLOPT_RESOLVE` in PHP; use an equivalent resolver override or a hosts-file entry in other clients). Keep the hostname in an HTTPS proxy URL for SNI and certificate verification; for SOCKS5 the address is enough. Re-resolve only on deliberate rotation.
 2. **One login, many requests: multiplex.** Hold one connection pool for the whole workload and let requests ride warm tunnels, then make the library actually share them. In curl that is `CURLMOPT_PIPELINING = CURLPIPE_MULTIPLEX` on the multi handle plus `CURLOPT_HTTP_VERSION = CURL_HTTP_VERSION_2TLS` on each handle, `CURLOPT_PIPEWAIT = true` on each handle so libcurl waits for a multiplexable connection instead of racing fresh ones open, and `CURLMOPT_MAX_HOST_CONNECTIONS = 1` when one connection should carry a whole origin. Multiplexing over a proxy requires libcurl 8.0.0 or later — older versions stack connections instead of reusing them through a proxy (both cargo and composer ship version-gated workarounds for exactly this). The origin must speak HTTP/2 for this to take effect: an HTTP/1.1 origin still gets one connection per in-flight request, which is why the counter below is the acceptance test rather than the settings. In a library that hides curl, this is whatever enables HTTP/2 connection reuse (httpx does it by default over an `https://` proxy; `requests`/urllib3 do not multiplex and will open one connection per in-flight request).
@@ -225,7 +225,7 @@ On each server object:
 
 - `hostname`. Rewrite to `{id}.proxy.nordvpn.com` before connecting.
 - `status`. Require `online`.
-- `load`. Integer 0–100. Prefer a lower load. Sort the list by `load` before picking. The recommendations URL is only a shorter list.
+- `load`. Integer 0–100. Prefer a lower load. Sort the list by `load` before choosing. The recommendations URL is only a shorter list.
 - `technologies[]`. Require an entry with `identifier` `proxy_ssl`. The human name is `HTTP Proxy (SSL)`.
 - `groups[]`. Require title `Standard VPN servers` (`identifier` `legacy_standard`, group id 11). Reject title `Dedicated IP` (`identifier` `legacy_dedicated_ip`, group id 9).
 - `specifications[]`. Reject a server that has `identifier` `virtual_location`. On the Ghana and Kenya servers the object was:
@@ -251,9 +251,9 @@ A server is eligible when all of the following hold:
 
 Choosing is a one-time act, not a per-request one. Sort eligible hosts by `load`, take the first few as candidates, and test each through a real tunnel: after `CONNECT`, fetch `https://ipinfo.io/json` and read `country`. The first candidate whose exit country is the country you asked for becomes the pinned server — write that host into configuration and start every workload on it. Keep the other verified candidates behind it, in order, as the failover list, and stop there. ipinfo reports `GB` for the United Kingdom, matching the API's `code` and matching the ISO code, including for `ukNNNN` hostnames. ipinfo and ipwho.is can disagree on the operator field because they read different data: ipinfo reads the ASN/ISP, ipwho.is reads the registered organisation. For `187.13.210.157`, ASN data shows AS137409/GSL while ipwho.is shows PacketHub United States. Both are correct; record both the ASN and the registered org when you pin an exit.
 
-The pinned server is the hostname plus the address verified at adoption. Resolve the hostname, verify the exit, and write both into configuration; re-resolve only on deliberate rotation. Verify candidates one at a time and spaced. Testing several candidates in parallel is a sweep, not selection.
+The pinned server is the hostname plus the address verified at adoption. Resolve the hostname, verify the exit, and write both into configuration; re-resolve only on deliberate rotation. Verify candidates one at a time and spaced. Testing several candidates in parallel is a fan-out, not selection.
 
-After pinning, do not consult the API, the load figures, or the recommendations endpoint to start work. Re-run this selection only when deliberately rotating: the pinned server is retired, its exit has moved, or it has failed and cooled down repeatedly. A small fixed set of live-tested hosts, changed rarely and on purpose, is the goal; a fresh pick per call recreates the credential-sharing shape the session limiter punishes.
+After pinning, do not consult the API, the load figures, or the recommendations endpoint to start work. Re-run this selection only when deliberately rotating: the pinned server is retired, its exit has moved, or it has failed and cooled down repeatedly. A small fixed set of live-tested hosts, changed rarely and on purpose, is the goal; a fresh choice per call recreates the credential-sharing shape the session limiter punishes.
 
 ## Building a client
 
@@ -264,7 +264,7 @@ Build the transport once and reuse it for the whole workload. The checklist belo
 3. **Bounded origins, multiplexed streams, generous timeouts.** Cap the number of distinct origins in flight at a configured constant regardless of queue size, and let one connection carry as many parallel requests as the origin allows: with HTTP/2 multiplexing, 100 requests to one origin completed in 1.00 s on a single connection, while each additional origin costs another authenticated session. A wider set of origins does not finish a throttled workload sooner; it trips the limiter and finishes nothing. Pair the width with per-request timeouts that let slow-but-healthy requests finish: 30 seconds minimum for bulk calls, 60 seconds for the default, 20 seconds for the proxy connect. A short timeout is a churn amplifier — it turns slow answers into failures, failures into retries, and retries into fresh authenticated sessions, which is exactly the traffic the limiter counts.
 4. **One attempt per host.** No repeats, no backoff loops, no replaying the pending set host-by-host on a refusal. A failure fails that host and moves on; giving up requires every configured path to have failed once.
 5. **Cooldown after total failure.** Record each path's outcome. A path whose last try failed everything sits out fresh starts for a cooldown (600 seconds is proven); a later success clears the mark. The record can live in a small state file shared across processes, so separate invocations do not each re-hammer a resting path. Use an atomic read-modify-write lock, and keep a separate credential-wide `auth` record: a 407/SOCKS refusal rests the whole credential, not just one path. When every path is cooling, fail fast with a cooldown error; do not fall back to the first path.
-6. **Probe the pinned path only.** A health check is one cheap request (one `ipinfo.io/json` style lookup) against the pinned server, at low frequency. Probe each unique pinned path once, not once per upstream group; cache the result for 30–60 seconds rather than opening a tunnel on every liveness ping. Stop the check on `proxy_auth` or `cooldown`; do not probe the next group with the same refused credential. Never sweep the whole server list as a health check: probing twenty servers mints twenty authenticated sessions and manufactures the very throttle the check is trying to measure. Failover candidates are verified once, when they are adopted — not on every cycle. Proxy health is not upstream health: an exit can answer `ipinfo` and still return origin `403`, `202`, or `429` for the target you care about. Probe the target separately when that distinction matters.
+6. **Probe the pinned path only.** A health check is one cheap request (one `ipinfo.io/json` style lookup) against the pinned server, at low frequency. Probe each unique pinned path once, not once per upstream group; cache the result for 30–60 seconds rather than opening a tunnel on every liveness ping. Stop the check on `proxy_auth` or `cooldown`; do not probe the next group with the same refused credential. Never scan the whole server list as a health check: probing twenty servers mints twenty authenticated sessions and manufactures the very throttle the check is trying to measure. Failover candidates are verified once, when they are adopted — not on every cycle. Proxy health is not upstream health: an exit can answer `ipinfo` and still return origin `403`, `202`, or `429` for the target you care about. Probe the target separately when that distinction matters.
 7. **Explicit proxy type.** Set the proxy type from the URL scheme (`socks5h`, `socks5`, `https`, `http`) in code. Do not let a library guess from the hostname: a guessed type can silently become a local-DNS cleartext attempt, which fails differently and is hard to diagnose. `socks5h` resolves names at the exit, the way a phone on that exit resolves them.
 8. **Credentials in one place.** The transport reads the service username and password from configuration or environment, drops them from its own environment after reading, and never logs them, puts them on a command line, or varies them per request.
 9. **Routing is configuration.** Providers, hosts, countries, and credentials live in config entries — an ordered list of named paths — never in transport code. Swapping a server is a config edit; the code that builds proxy options from a path entry does not change.
@@ -323,7 +323,7 @@ Exits observed through the tunnel:
 
 Re-verify the exit after any rotation; the address behind a hostname can change.
 
-Use the `socks5h` scheme so the exit resolves target names. Opening a SOCKS5 connection is a greeting and a credential check; opening an HTTPS-proxy tunnel is a TCP connection, a TLS session, a CONNECT, and a login challenge. Despite the longer handshake on paper, cold-session setup time measured on a live route favors neither consistently: same-region samples showed SOCKS at 0.66 s and HTTPS at 0.53 s to first byte, so the "SOCKS is cheaper to mint" rule does not hold — pick the primary per verified exit (reachability, shed history, latency), not per protocol, and treat HTTPS as a full peer of SOCKS rather than a depth path. The set is small and fixed — pin from it exactly as with HTTPS hosts, keep the remaining hosts as ordered failover, and apply every rule above unchanged: one path at a time, capped width, one attempt per host, cooldown after total failure, and a SOCKS5 auth rejection stops work under the auth-refusal rule just as a 407 does. Verify each host's exit through the tunnel before trusting it, as with any server in this document.
+Use the `socks5h` scheme so the exit resolves target names. Opening a SOCKS5 connection is a greeting and a credential check; opening an HTTPS-proxy tunnel is a TCP connection, a TLS session, a CONNECT, and a login challenge. Despite the longer handshake on paper, cold-session setup time measured on a live route favors neither consistently: same-region samples showed SOCKS at 0.66 s and HTTPS at 0.53 s to first byte, so the "SOCKS is cheaper to mint" rule does not hold — choose the primary per verified exit (reachability, shed history, latency), not per protocol, and treat HTTPS as a full peer of SOCKS rather than a depth path. The set is small and fixed — pin from it exactly as with HTTPS hosts, keep the remaining hosts as ordered failover, and apply every rule above unchanged: one path at a time, capped width, one attempt per host, cooldown after total failure, and a SOCKS5 auth rejection stops work under the auth-refusal rule just as a 407 does. Verify each host's exit through the tunnel before trusting it, as with any server in this document.
 
 ### The fleet
 
@@ -373,7 +373,7 @@ The registered-operator lookup covers 690 station prefixes and 88 operator label
 
 ### Server networks by announcing ASN
 
-Every eligible server station IP was resolved to its origin AS (Team Cymru, longest match). Each prefix was also resolved to its registered operator (ip-api batch, 690 prefixes). These are station networks; exit IPs were verified to share the station network in the sampled cases. The GSL example is verified in both directions: station `187.13.210.26` is AS137409/GSL, and the exit `187.13.210.157` is AS137409 with registered org PacketHub United States. Sweeping per-server exit IPs would need one authenticated tunnel per server and was not run.
+Every eligible server station IP was resolved to its origin AS (Team Cymru, longest match). Each prefix was also resolved to its registered operator (ip-api batch, 690 prefixes). These are station networks; exit IPs were verified to share the station network in the sampled cases. The GSL example is verified in both directions: station `187.13.210.26` is AS137409/GSL, and the exit `187.13.210.157` is AS137409 with registered org PacketHub United States. Scanning per-server exit IPs would need one authenticated tunnel per server and was not run.
 
 | ASN | Announcing network | Registered operator | Eligible servers | Prefixes |
 |---|---|---|---:|---:|
@@ -1276,38 +1276,29 @@ single authenticated pool on a host that gives you no daemon.
 
 #### The worker, concretely
 
-It is one CLI process, started by cron, that binds unix sockets and serves
-requests from web processes concurrently (one fiber per RPC, booking lane
-first). Web processes never talk to Nord; they talk to the sockets. One
-process, one pin, one tunnel table — never one process per lane, never
-per-request rotation across exits.
+It is one CLI process, started by cron, that binds a socket under your
+`state_dir` and serves callers concurrently. Callers never talk to the proxy
+directly; they talk to the socket. One process, one pin, one tunnel table —
+never one process per caller class, never per-request rotation across exits.
 
-Start it idempotently, so cron can call it every minute and only the first call
-does anything:
+Start it idempotently, so a scheduler can call it every minute and only the
+first call does anything. The library's own entry point already refuses a
+second bind on a live socket, and its lock makes the check-and-bind atomic:
 
-```php
-<?php
-// bin/egress_worker.php --ensure
-$socket = __DIR__ . '/../ubm_data/egress.sock';
-$lock = fopen(__DIR__ . '/../ubm_data/egress.lock', 'c');
-if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
-    exit(0); // already served
-}
-// spawn a detached copy that binds the socket and holds the lock
-exec(sprintf(
-    'setsid %s %s --serve --config=%s >>%s 2>&1 < /dev/null &',
-    escapeshellarg(PHP_BINARY),
-    escapeshellarg(__FILE__),
-    escapeshellarg($configPath),
-    escapeshellarg($logPath)
-));
+```bash
+# every minute: start the process if it is not already serving
+php /path/to/bin/nord-egress serve --config=/path/to/config.php --runtime=3000
 ```
 
-The serve loop accepts one connection, reads one JSON line, answers, closes:
+State (socket, lock, gate files) lives under the configured `state_dir`;
+choose a path your account owns and keep it out of any document root.
+
+The serve loop accepts connections, reads one JSON line per request, answers,
+closes:
 
 ```php
 <?php
-// bin/egress_worker.php --serve
+// sketch of the loop the library's Server runs for you
 $srv = stream_socket_server('unix://' . $socket, $errno, $errstr);
 if ($srv === false) {
     fwrite(STDERR, "bind failed: $errstr\n");
@@ -1368,9 +1359,10 @@ timeout must sit under that in turn.
 
 1. **Start from cron**, every minute, with `--ensure`. The lock makes it
    idempotent; no other scheduler is needed.
-2. **Keep the role count small and separate.** A read worker and a booking
-   worker on separate sockets stop a slow read from sitting in front of a
-   booking. Separate roles are not separate pools multiplied.
+2. **Keep the role count small and separate.** Separate the long-running
+   batch work from the interactive requests, on separate sockets, so a slow
+   batch read never sits in front of an interactive one. Separate roles are
+   not separate pools multiplied.
 3. **Recycle before the host's process cap.** Track uptime in the loop; when it
    nears the cap, spawn a replacement, wait until its socket answers, then
    exit. Callers retry the same request id, so the handoff is a retry, not an
@@ -1436,7 +1428,7 @@ Three ways to point Chrome at it follow. The TLS session and the `CONNECT` under
 
 Chrome talks cleartext HTTP to `127.0.0.1`. A small local forwarder adds `Proxy-Authorization` and holds the TLS session to Nord. Chrome's proxy flag stays `http://`, because the TLS hop is the forwarder's job. Pointing Chrome at `https://127.0.0.1` would make Chrome try to negotiate TLS with the forwarder.
 
-Any language can host that forwarder. It listens on `127.0.0.1`, reads the service credentials, and drops them from its own environment. Chrome's connections to it are long-lived: the browser opens a connection per origin and reuses it across requests. For each browser connection the forwarder opens one TLS session to the one pinned host, `{id}.proxy.nordvpn.com:89` (port `90` on the same host selects the CyberSec-filtered listener), with that hostname set for verification (`ssl.create_default_context().wrap_socket(..., server_hostname=proxy_host)` in Python). Inside that TLS session it writes the `CONNECT` from the wire-protocol section and, after the upstream 200, splices bytes in both directions for as long as the browser keeps the connection. One browser connection therefore costs one upstream session, and a busy window's many requests ride the connections Chrome already holds. Absolute-form `GET` and `POST` from Chrome go through the same TLS session with the same Basic header. Hop-by-hop headers (`Proxy-Authorization`, `Proxy-Connection`, `Connection`, `Transfer-Encoding`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`) are dropped on the way through, and the service `Proxy-Authorization` is added. Point the forwarder at the pinned host only; host selection happens once, when the forwarder starts, under the choosing rules above. A forwarder that re-picks or rotates its upstream per connection recreates the session churn the limiter counts.
+Any language can host that forwarder. It listens on `127.0.0.1`, reads the service credentials, and drops them from its own environment. Chrome's connections to it are long-lived: the browser opens a connection per origin and reuses it across requests. For each browser connection the forwarder opens one TLS session to the one pinned host, `{id}.proxy.nordvpn.com:89` (port `90` on the same host selects the CyberSec-filtered listener), with that hostname set for verification (`ssl.create_default_context().wrap_socket(..., server_hostname=proxy_host)` in Python). Inside that TLS session it writes the `CONNECT` from the wire-protocol section and, after the upstream 200, splices bytes in both directions for as long as the browser keeps the connection. One browser connection therefore costs one upstream session, and a busy window's many requests ride the connections Chrome already holds. Absolute-form `GET` and `POST` from Chrome go through the same TLS session with the same Basic header. Hop-by-hop headers (`Proxy-Authorization`, `Proxy-Connection`, `Connection`, `Transfer-Encoding`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`) are dropped on the way through, and the service `Proxy-Authorization` is added. Point the forwarder at the pinned host only; host selection happens once, when the forwarder starts, under the choosing rules above. A forwarder that re-chooses or rotates its upstream per connection recreates the session churn the limiter counts.
 
 When Nord rejects `CONNECT`, answer Chrome with an error of the forwarder's own. HTTP 502 is the usual status. The browser then sees that status, and Nord's 407 stays in the forwarder's log. If the rejection is a login refusal, the forwarder stops opening new upstream sessions and keeps answering 502 until restarted after a cooldown; it does not walk a host list looking for a server that accepts the same login.
 
@@ -1563,7 +1555,7 @@ Firefox can use the forwarder from setup 1. In Firefox's manual proxy form, set 
 | TLS error against a private Nord CA | Port 443. On `ng13` that certificate was `CN=ng13.nordvpn.com`, issuer `CN=NordVPN CA12`. |
 | HTTP 407 | The password is not the service password, or the username is not the service username, or the server's groups include `Dedicated IP`. A 407 can also arrive as a normal response to an absolute-form HTTP request; treat the status code as auth regardless of whether curl reports an error. |
 | Failures mentioning "too many connections" or a device limit | The proxy's own per-credential session accounting (`trailer: session_*`), NOT the 10 VPN device slots. The credential is throttled: stop all work on it, wait out a cooldown, and restart on the pinned server with reused connections at capped width. Rotating servers, widening concurrency, or moving the workload to another credential prolongs the throttle. |
-| Works in a single curl, flakes under load | Session churn: fresh authenticated sessions per request, per-call host picking, a pool rebuilt per wave, forked workers each holding a private pool (forking defeats pooling — one process must own it), a health check sweeping many servers, or a short per-request timeout turning slow waves into failures and retries. Pin one server, hold one pool in one process, cap the wave width, give waves generous timeouts, pace the waves, and probe the pinned path only. |
+| Works in a single curl, flakes under load | Session churn: fresh authenticated sessions per request, per-call host choosing, a pool rebuilt per wave, forked workers each holding a private pool (forking defeats pooling — one process must own it), a health check scanning many servers, or a short per-request timeout turning slow waves into failures and retries. Pin one server, hold one pool in one process, cap the wave width, give waves generous timeouts, pace the waves, and probe the pinned path only. |
 | First calls succeed, later calls return 407 on every host | The credential is throttled, not the hosts. A login refused everywhere is an account-level signal: stop, cool down, and resume on the pinned server. Trying the remaining hosts only replays the refused login. A single host accepting during the burst does not prove the credential is healthy. |
 | SOCKS5 server rejects the username/password | The same event as HTTP 407: the credential was refused. Apply the auth-refusal rule — stop the operation and cool down instead of walking the SOCKS host list. |
 | HTTP 403, 202-empty, or 429 from the origin on every exit | The origin is blocking or throttling the exit address. This is not the proxy credential limiter; rotating the credential does not fix it. Move to a different verified exit or wait. Keep it out of the `proxy_auth` count. |
@@ -1582,9 +1574,9 @@ Firefox can use the forwarder from setup 1. In Firefox's manual proxy form, set 
 
 Repeat the dump, keep servers whose technologies include `proxy_ssl`, and split them with the eligible-server rules above. Group by `locations[0].country.code` for the country tables, and by station prefix for the ASN and prefix tables. A country belongs in the first table when at least one server is eligible. It belongs in the second when it has `proxy_ssl` servers and zero eligible servers. City counts are eligible servers only.
 
-The tables above are the fleet. When deliberately rotating, pick the replacement from the eligible set (the recommendations API is the short candidate list), verify its exit through a tunnel, and pin the new host in configuration; a retired hostname leaves the configuration at that same deliberate rotation, not before it.
+The tables above are the fleet. When deliberately rotating, choose the replacement from the eligible set (the recommendations API is the short candidate list), verify its exit through a tunnel, and pin the new host in configuration; a retired hostname leaves the configuration at that same deliberate rotation, not before it.
 
-City lists sort by count descending, name ascending on ties; the Dedicated IP column counts online `proxy_ssl` servers in that country carrying the Dedicated IP group and no `virtual_location` flag. Fleet and country counts in this document come from a full `/v1/servers?limit=0` download; re-run this rebuild to refresh them. The ASN table rebuilds the same way: resolve every eligible station with `dig +short <reversed-ip>.origin.asn.cymru.com TXT`, keep the longest-match record on multi-record answers, and collapse prefixes per ASN. The registered-operator column comes from a per-prefix RIR/ip-api lookup (`data/nord_prefix_org.tsv`); normalize legal suffixes (`Limited`, `Ltd`, `S.A.`, `LLC`, `Pty LTD`) and spellings (`Packethub`, `DataCamp`, `M247 Europe SRL`, `Cdnext`, `Cdn77`) before grouping. The Chrome proxy app's `scripts/build_nord_catalog.py --org-map data/nord_prefix_org.tsv` writes the catalog's `org` column. The country pair table is the distinct set of network pairs seen in each country's eligible rows.
+City lists sort by count descending, name ascending on ties; the Dedicated IP column counts online `proxy_ssl` servers in that country carrying the Dedicated IP group and no `virtual_location` flag. Fleet and country counts in this document come from a full `/v1/servers?limit=0` download; re-run this rebuild to refresh them. The ASN table rebuilds the same way: resolve every eligible station with `dig +short <reversed-ip>.origin.asn.cymru.com TXT`, keep the longest-match record on multi-record answers, and collapse prefixes per ASN. The registered-operator column comes from a per-prefix RIR/ip-api lookup; normalize legal suffixes (`Limited`, `Ltd`, `S.A.`, `LLC`, `Pty LTD`) and spellings (`Packethub`, `DataCamp`, `M247 Europe SRL`, `Cdnext`, `Cdn77`) before grouping. The country pair table is the distinct set of network pairs seen in each country's eligible rows.
 
 ## Sources
 
@@ -1596,4 +1588,4 @@ City lists sort by count descending, name ascending on ties; the Dedicated IP co
 - [What open ports does NordVPN offer?](https://support.nordvpn.com/hc/en-us/articles/19684449567121-What-open-ports-does-NordVPN-offer) Covers OpenVPN, IKEv2, and NordLynx. Port 89 is absent.
 - [NordVPN Proxy servers explained](https://support.nordvpn.com/hc/en-us/articles/19685375790865-NordVPN-Proxy-servers-explained). Describes the extension.
 - Server API used for every count in this document: `https://api.nordvpn.com/v1/servers`, `https://api.nordvpn.com/v1/servers/countries`, `https://api.nordvpn.com/v1/technologies`.
-- Announcing ASN: Team Cymru origin lookup (`dig +short <reversed-ip>.origin.asn.cymru.com TXT`) and `https://www.team-cymru.com/ip-asn-mapping`. Registered operator: `https://ip-api.com/batch`; the resolved prefix table is `data/nord_prefix_org.tsv`.
+- Announcing ASN: Team Cymru origin lookup (`dig +short <reversed-ip>.origin.asn.cymru.com TXT`) and `https://www.team-cymru.com/ip-asn-mapping`. Registered operator: `https://ip-api.com/batch`.

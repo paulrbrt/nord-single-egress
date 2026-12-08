@@ -215,9 +215,17 @@ final class ServerCatalog
             return null;
         }
         $raw = @file_get_contents($this->cacheFile);
-        $data = is_string($raw) ? json_decode($raw, true) : null;
+        if ($raw === false) {
+            throw new EgressException("catalog: cannot read {$this->cacheFile}");
+        }
+        if (trim($raw) === '') {
+            throw new EgressException("catalog: {$this->cacheFile} is empty (torn write?)");
+        }
+        $data = json_decode($raw, true);
         if (!is_array($data) || !is_array($data['rows'] ?? null)) {
-            return null;
+            // A corrupt cache is not an empty catalog: the last good list
+            // must never silently vanish because one write tore.
+            throw new EgressException("catalog: {$this->cacheFile} is not valid catalog state");
         }
         return [
             'rows' => $data['rows'],
@@ -238,12 +246,20 @@ final class ServerCatalog
             @mkdir($dir, 0770, true);
         }
         $tmp = $this->cacheFile . '.tmp.' . getmypid();
-        $payload = (string)json_encode($data);
+        try {
+            $payload = (string)json_encode($data, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new EgressException('catalog: cannot encode cache: ' . $e->getMessage(), 0, $e);
+        }
         if (@file_put_contents($tmp, $payload) !== strlen($payload)) {
             @unlink($tmp);
-            return;
+            throw new EgressException("catalog: cannot write {$this->cacheFile}");
         }
-        @rename($tmp, $this->cacheFile);
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $this->cacheFile)) {
+            @unlink($tmp);
+            throw new EgressException("catalog: cannot replace {$this->cacheFile}");
+        }
     }
 
     /** @return resource|null */

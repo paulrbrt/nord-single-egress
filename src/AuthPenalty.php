@@ -191,15 +191,32 @@ final class AuthPenalty
         ];
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * @return array<string, mixed>
+     * @throws EgressException when the state file exists but cannot be trusted:
+     *         an unreadable or corrupt penalty file read as "no penalty" would
+     *         silently un-rest a refused credential.
+     */
     private function read(): array
     {
-        if ($this->stateFile === '' || !is_file($this->stateFile)) {
+        if ($this->stateFile === '') {
+            return [];
+        }
+        if (!is_file($this->stateFile)) {
             return [];
         }
         $raw = @file_get_contents($this->stateFile);
-        $decoded = is_string($raw) ? json_decode($raw, true) : null;
-        return is_array($decoded) ? $decoded : [];
+        if ($raw === false) {
+            throw new EgressException("auth penalty: cannot read {$this->stateFile}");
+        }
+        if (trim($raw) === '') {
+            throw new EgressException("auth penalty: {$this->stateFile} is empty (torn write?)");
+        }
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            throw new EgressException("auth penalty: {$this->stateFile} is not valid JSON state");
+        }
+        return $decoded;
     }
 
     /**
@@ -221,18 +238,27 @@ final class AuthPenalty
             @mkdir($dir, 0770, true);
         }
         $lock = @fopen($this->stateFile . '.lock', 'c');
-        if (is_resource($lock)) {
-            @flock($lock, LOCK_EX);
+        if (!is_resource($lock) || !@flock($lock, LOCK_EX)) {
+            // Without the lock the read-modify-write is not atomic against
+            // sibling processes; fail closed rather than lose a penalty.
+            if (is_resource($lock)) {
+                @fclose($lock);
+            }
+            throw new EgressException("auth penalty: cannot lock {$this->stateFile}");
         }
         try {
             $st = $fn($this->read());
             $st['updated'] = $now;
             $tmp = $this->stateFile . '.tmp.' . getmypid();
-            $payload = (string)json_encode($st);
-            if (@file_put_contents($tmp, $payload) === strlen($payload)) {
-                @rename($tmp, $this->stateFile);
-            } else {
+            $payload = (string)json_encode($st, JSON_THROW_ON_ERROR);
+            if (@file_put_contents($tmp, $payload) !== strlen($payload)) {
                 @unlink($tmp);
+                throw new EgressException("auth penalty: cannot write {$this->stateFile}");
+            }
+            @chmod($tmp, 0600);
+            if (!@rename($tmp, $this->stateFile)) {
+                @unlink($tmp);
+                throw new EgressException("auth penalty: cannot replace {$this->stateFile}");
             }
             return [
                 'exit_resting_until' => $now + $this->exitRestSeconds,

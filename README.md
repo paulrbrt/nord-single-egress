@@ -188,16 +188,18 @@ It moves bytes through one exit. It has no opinion about your application:
   there is no work queue inside the process, and nothing is buffered on your
   behalf.
 
-## Runs on shared hosting
+## Runs anywhere PHP runs
 
-This was built for the kind of box where you get PHP and a cron entry and
-nothing else — no root, no systemd, no supervisor, no ability to install a
-daemon.
+This does not target shared hosting specifically. It runs on a dedicated
+server, a container, a VPS, or a cheap shared plan: wherever PHP 8.1+ with
+`ext-curl` runs and a long-lived foreground process is allowed.
 
-- **No extensions beyond `curl` and `json`.** No `pcntl`, no `posix`, no
-  sockets extension: the unix socket is plain `stream_socket_server`.
-- **One process, no fork, no threads.** `serve` is foreground; if it dies, the
-  next cron tick restarts it.
+- **No required extensions beyond `curl` and `json`.** Optional, guarded
+  enhancements use `posix` (lease-owner liveness) and `pcntl` (signal
+  handling in the CLI entry point) only when present; without them the
+  library still runs, with lease-liveness falling back to TTL expiry.
+- **One process owns the tunnels.** `serve` is foreground; supervise it with
+  systemd, a supervisor, a container init, or a cron relaunch — your choice.
 - **Cron-safe relaunch.** `serve` refuses to start when a live server already
   answers on the socket, so a `* * * * *` entry cannot unlink a working socket
   out from under live traffic. Use `--runtime=NN` to bound each run below the
@@ -228,9 +230,9 @@ roundtrip over a unix socket.
   have several, run one process per account and give each its own `state_dir`.
 - **Per-request IP rotation.** That is the opposite shape: you want a new login
   per request, and this library is built to minimise logins.
-- **A shared multi-tenant host** where you cannot supervise a long-lived
-  process. `serve` is a foreground daemon; it belongs under systemd, s6 or
-  supervisor.
+- **A host where no long-lived process may run at all.** `serve` is a
+  foreground daemon; without permission to hold one, use direct per-request
+  tunnels in your own code instead.
 
 ## Notes on providers
 
