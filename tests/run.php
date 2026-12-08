@@ -29,7 +29,6 @@ spl_autoload_register(static function (string $class) use ($root): void {
 });
 
 use NordSingleEgress\AlreadyServed;
-use NordSingleEgress\AuthPenalty;
 use NordSingleEgress\Client;
 use NordSingleEgress\Config;
 use NordSingleEgress\ConnectionLost;
@@ -566,7 +565,7 @@ try {
 }
 check('exhausted attempts surface the transport error', $death);
 
-echo "manager: exit pressure and cooldown\n";
+echo "manager: exit pressure, no timers\n";
 $stateDir = tmp_dir();
 $pressureClock = 5_000.0;
 $pressureTransports = [];
@@ -587,25 +586,25 @@ check('the first tunnel rides the pin', end($pressureTransports)->exit?->id === 
 check('a pressure report moves the exit', $manager->reportPressure('o1') === true);
 $stats = $manager->stats();
 check('pressure is recorded per exit', ($stats['pressure']['a1']['pressure'] ?? 0) === 1);
-check('the pressured exit cools for the dwell',
-    ($stats['pressure']['a1']['cooling_until'] ?? null) === 5_030.0,
-    var_export($stats['pressure']['a1']['cooling_until'] ?? null, true));
-check('the remaining cooldown is exposed', ($stats['pressure']['a1']['cooling_s'] ?? null) === 30.0);
+check('pressure carries no timer fields',
+    !isset($stats['pressure']['a1']['cooling_until'])
+    && !isset($stats['pressure']['a1']['cooling_s']));
 
 $manager->request('o2', 'GET', 'https://example.test/2');
-check('a cooling exit is skipped by the next tunnel', end($pressureTransports)->exit?->id === 'a2');
+check('a pressured exit is passed over by the next tunnel', end($pressureTransports)->exit?->id === 'a2');
 check('a second report inside the dwell does not rotate', $manager->reportPressure('o2') === false);
 $stats = $manager->stats();
-check('a refused report still cools its exit', ($stats['pressure']['a2']['pressure'] ?? 0) === 1);
+check('a refused report still pressures its exit', ($stats['pressure']['a2']['pressure'] ?? 0) === 1);
 check('a report with no warm origin is ignored', $manager->reportPressure('nobody') === false);
 
 $pressureClock = 5_031.0;
 $manager->request('o3', 'GET', 'https://example.test/3');
-check('an expired cooldown is usable again', end($pressureTransports)->exit?->id === 'a1');
+check('after the dwell the less-used exit serves again', end($pressureTransports)->exit?->id === 'a1');
 check('a fresh report rotates again', $manager->reportPressure('o3') === true);
 $manager->request('o4', 'GET', 'https://example.test/4');
-check('a cooling exit is skipped even when the cursor points at it',
-    end($pressureTransports)->exit?->id === 'a2');
+check('equal pressure falls to cursor order', end($pressureTransports)->exit?->id === 'a1');
+check('a successful open clears the exit pressure',
+    ($manager->stats()['pressure']['a1']['pressure'] ?? null) === 0);
 
 echo "protocol: long lines\n";
 $longStream = fopen('php://temp', 'r+');
@@ -1068,7 +1067,7 @@ $ldir = tmp_dir();
 $rclock = 1_000_000.0;
 $ledger = new RotationLedger(
     $ldir . '/rotation.json',
-    5, 600, 300, 600, 6, 10,
+    5, 300, 600, 6, 10,
     static function () use (&$rclock): float { return $rclock; }
 );
 $ledger->markVerified('e1', true);
@@ -1076,23 +1075,23 @@ $ledger->markServing('e1', true);
 check('ledger: a verified exit is serving', $ledger->stateOf('e1') === RotationLedger::SERVING);
 check('ledger: it is usable', $ledger->usable('e1'));
 
-// four sheds are not enough, the fifth cools it
+// four sheds are not enough, the fifth holds it
 for ($i = 0; $i < 4; $i++) {
     $ledger->record('e1', RotationLedger::SHED);
 }
 check('ledger: four sheds keep it serving', $ledger->stateOf('e1') === RotationLedger::SERVING);
 $ledger->record('e1', RotationLedger::SHED);
-check('ledger: the fifth shed cools it', $ledger->stateOf('e1') === RotationLedger::COOLING);
-check('ledger: a cooling exit is not usable', !$ledger->usable('e1'));
+check('ledger: the fifth shed holds it', $ledger->stateOf('e1') === RotationLedger::HELD);
+check('ledger: a held exit is not usable', !$ledger->usable('e1'));
 
 // a credential refusal changes nothing about the exit
 $before = $ledger->stateOf('e1');
 $ledger->record('e1', RotationLedger::AUTH);
-check('ledger: a 407 never rotates or cools an exit', $ledger->stateOf('e1') === $before);
+check('ledger: a 407 never rotates or holds an exit', $ledger->stateOf('e1') === $before);
 
-// cooldown expiry is not enough: evidence is needed
+// time passing is not evidence: a held exit returns only on a probe
 $rclock += 601.0;
-check('ledger: after cooldown it is still not usable without a probe', !$ledger->usable('e1'));
+check('ledger: after time passes it is still not usable without a probe', !$ledger->usable('e1'));
 $ledger->markVerified('e1', true);
 check('ledger: a successful probe makes it warm', $ledger->usable('e1'));
 
@@ -1104,12 +1103,12 @@ for ($i = 0; $i < 2; $i++) {
 }
 check('ledger: two transport failures keep it', $ledger->stateOf('e2') === RotationLedger::SERVING);
 $ledger->record('e2', RotationLedger::TRANSPORT);
-check('ledger: the third cools it', $ledger->stateOf('e2') === RotationLedger::COOLING);
+check('ledger: the third holds it', $ledger->stateOf('e2') === RotationLedger::HELD);
 
 // login budget
 $fresh = new RotationLedger(
     $ldir . '/budget.json',
-    5, 600, 300, 600, 6, 10,
+    5, 300, 600, 6, 10,
     static function () use (&$rclock): float { return $rclock; }
 );
 $allowed = 0;
@@ -1125,7 +1124,7 @@ check('ledger: the login budget caps a burst at five per minute', $allowed === 5
 // persistence: a new object sees the old state
 $reloaded = new RotationLedger(
     $ldir . '/rotation.json',
-    5, 600, 300, 600, 6, 10,
+    5, 300, 600, 6, 10,
     static function () use (&$rclock): float { return $rclock; }
 );
 check('ledger: state survives a restart', $reloaded->stateOf('e1') === RotationLedger::WARM);
@@ -1134,97 +1133,6 @@ check('ledger: state survives a restart', $reloaded->stateOf('e1') === RotationL
 $ledger->markVerified('e3', true);
 $pick = $ledger->chooseReplacement(['e1', 'e3'], ['e1']);
 check('ledger: the replacement is not already serving', $pick === 'e3', (string)$pick);
-
-echo "auth penalty: one refusal rests an exit, a cluster rests the credential\n";
-$adir = tmp_dir();
-$aclock = 1_000_000.0;
-$mkPenalty = static function (int $clusterN = 3) use ($adir, &$aclock): AuthPenalty {
-    return new AuthPenalty(
-        $adir . '/auth-penalty.json',
-        60,
-        $clusterN,
-        60,
-        60,
-        300,
-        static function () use (&$aclock): float { return $aclock; }
-    );
-};
-$p1 = $mkPenalty();
-$p1->recordRefusal('uk1');
-check('one 407 rests only that exit', $p1->exitResting('uk1'));
-check('another exit keeps serving after one 407', !$p1->exitResting('uk2'));
-check('one 407 writes NO credential window', !$p1->credentialResting(),
-    (string)$p1->penaltyUntil());
-check('the refusal names the exit in status', $p1->status()['exits_resting'] === 1,
-    (string)$p1->status()['exits_resting']);
-
-// The exit rest ends by time.
-$aclock += 61.0;
-check('an exit rest ends after its window', !$mkPenalty()->exitResting('uk1'));
-
-// A cluster of DISTINCT exits inside the window arms the credential.
-$p2 = $mkPenalty();
-$p2->recordRefusal('uk1');
-$p2->recordRefusal('uk2');
-check('two distinct exits do not rest the credential', !$p2->credentialResting());
-$p2->recordRefusal('uk3');
-check('three distinct exits rest the credential', $p2->credentialResting(),
-    (string)$p2->penaltyUntil());
-$until = $p2->penaltyUntil();
-check('the first credential window is 60 s', $until - (int)$aclock === 60,
-    (string)($until - (int)$aclock));
-
-// The same exit refusing repeatedly never counts as a cluster.
-$aclock += 400.0;
-$p3 = $mkPenalty();
-for ($i = 0; $i < 5; $i++) {
-    $p3->recordRefusal('uk9');
-    $aclock += 1.0;
-}
-check('one exit refusing five times is still one exit', !$p3->credentialResting());
-
-// A fresh cluster after the window doubles, then caps.
-$aclock += 10.0;
-$p4 = $mkPenalty();
-foreach (['uk1', 'uk2', 'uk3'] as $x) {
-    $p4->recordRefusal($x);
-}
-check('repeat cluster doubles the window', $p4->penaltyUntil() - (int)$aclock === 120,
-    (string)($p4->penaltyUntil() - (int)$aclock));
-// 60 -> 120 -> 240 -> 300 (capped): each fresh episode needs a new clock far
-// enough past the memory window to start a fresh escalation step.
-$aclock += 400.0;
-$p5 = $mkPenalty();
-foreach (['uk1', 'uk2', 'uk3'] as $x) {
-    $p5->recordRefusal($x);
-}
-check('the next fresh cluster doubles again', $p5->penaltyUntil() - (int)$aclock === 240,
-    (string)($p5->penaltyUntil() - (int)$aclock));
-$aclock += 400.0;
-$p5b = $mkPenalty();
-foreach (['uk1', 'uk2', 'uk3'] as $x) {
-    $p5b->recordRefusal($x);
-}
-check('the window caps at 300 s', $p5b->penaltyUntil() - (int)$aclock === 300,
-    (string)($p5b->penaltyUntil() - (int)$aclock));
-
-// Refusals outside the cluster window do not add up.
-$aclock += 5000.0;
-$p6 = $mkPenalty();
-$p6->recordRefusal('uk1');
-$aclock += 120.0;
-$p6->recordRefusal('uk2');
-$aclock += 120.0;
-$p6->recordRefusal('uk3');
-check('refusals spread out are not a cluster', !$p6->credentialResting());
-
-// A success clears that exit's rest and never arms anything.
-$aclock += 500.0;
-$p7 = $mkPenalty();
-$p7->recordRefusal('uk1');
-$p7->recordSuccess('uk1');
-check('a success clears the exit rest', !$p7->exitResting('uk1'));
-
 
 echo "config: invalid gate keys and leases are refused at the boundary\n";
 try {
@@ -1247,21 +1155,6 @@ try {
 
 echo "state files: corrupt state fails closed, never reads as empty\n";
 $corruptDir = tmp_dir();
-file_put_contents($corruptDir . '/auth-penalty.json', '{not json');
-$corruptPenalty = new AuthPenalty($corruptDir . '/auth-penalty.json', 60, 3);
-try {
-    $corruptPenalty->recordRefusal('uk1');
-    check('auth penalty: corrupt state fails closed', false);
-} catch (EgressException) {
-    check('auth penalty: corrupt state fails closed', true);
-}
-try {
-    $corruptPenalty->exitResting('uk1');
-    check('auth penalty: a corrupt read fails closed', false);
-} catch (EgressException) {
-    check('auth penalty: a corrupt read fails closed', true);
-}
-
 file_put_contents($corruptDir . '/login-gate-credential.json', '{not json');
 $corruptLogin = new LoginGate($corruptDir, 1, 60, 1);
 try {
@@ -1301,7 +1194,7 @@ $claimDir = tmp_dir();
 $claimClock = 2_000_000_000.0;
 $claims = new RotationLedger(
     $claimDir . '/claims.json',
-    5, 600, 300, 600, 6, 10,
+    5, 300, 600, 6, 10,
     static function () use (&$claimClock): float { return $claimClock; }
 );
 check('claims: the first candidate under its ceiling wins',
@@ -1314,7 +1207,7 @@ check('claims: counts are recorded per exit',
     $claims->claimCount('e1', 600) === 2 && $claims->claimCount('e2', 600) === 1);
 $reloadedClaims = new RotationLedger(
     $claimDir . '/claims.json',
-    5, 600, 300, 600, 6, 10,
+    5, 300, 600, 6, 10,
     static function () use (&$claimClock): float { return $claimClock; }
 );
 check('claims: state survives a restart',

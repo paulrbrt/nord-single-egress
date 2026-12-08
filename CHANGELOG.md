@@ -4,6 +4,38 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-08
+
+### Removed (breaking)
+
+- **`AuthPenalty` is gone.** A refused login (407) rested the exit, and a
+  cluster of refusals rested the whole credential behind adaptive windows.
+  That manufactured multi-minute outages out of one-request failures: the
+  penalty, not the provider, was the outage. A 407 now fails the request
+  that hit it and is recorded nowhere - no rest, no window, no parked fleet.
+- **`RotationLedger` cooldowns are gone.** The `cooldown_until` row field,
+  the `COOLDOWN_S` constant and the constructor's cooldown parameter are
+  removed, and the `COOLING` state is renamed `HELD`: an exit held out on
+  evidence (sheds, transport deaths) returns only on evidence (a rehab
+  probe or a run of good reads), never on a timer.
+- **`Manager` cooling windows are gone.** Pressure reports no longer set a
+  `cooling_until` timestamp; new tunnels prefer unpressured exits by score,
+  and a successful open clears an exit's pressure. `stats()` pressure rows
+  carry only the count.
+
+### Changed
+
+- The shape that keeps 407 rare is stated plainly: one process holds the
+  tunnels, the concurrent-session gate caps how many stand open, and the
+  exit set stays small and known-good. README and provider docs rewritten
+  to match; no timer-based refusal handling remains anywhere.
+
+### Tests
+
+139 offline checks: the AuthPenalty suite is deleted with the class, the
+ledger holds/returns on evidence pins replace the cooldown pins, and the
+manager pins cover pressure-without-timers and clear-on-open.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added

@@ -23,9 +23,10 @@ namespace NordSingleEgress;
  *   metered per credential, not per origin: ten origins are still one account.
  * - **Rotation is pressure-driven and rate-limited.** A dead tunnel or a wave
  *   of empty answers moves the exit, but never more often than the dwell.
- * - **A pressured exit rests.** After a pressure report its cooldown keeps it
- *   out of new tunnels until it expires, so a wave rotates once and stays off
- *   the bad exit instead of bouncing back to it.
+ * - **A pressured exit is passed over.** After a pressure report new tunnels
+ *   prefer exits standing unpressured, so a wave rotates once and stays off
+ *   the bad exit instead of bouncing back to it; a successful open on the
+ *   pressured exit clears its pressure. Nothing rests on a timer.
  * - **Handoff is explicit.** The process can hand over with a declared warm
  *   budget instead of dying cold.
  */
@@ -34,7 +35,7 @@ final class Manager
     /** @var array<string, array{transport: Transport, path: ExitPath, opened: float, used: float, strikes: int, lease: ?string}> */
     private array $tunnels = [];
 
-    /** @var array<string, array{pressure: int, cooling_until: ?float}> keyed by exit id */
+    /** @var array<string, array{pressure: int}> keyed by exit id */
     private array $exitPressure = [];
 
     private int $rotations = 0;
@@ -227,6 +228,8 @@ final class Manager
             'strikes' => 0,
             'lease' => $lease,
         ];
+        // A successful open is the evidence that clears this exit's pressure.
+        unset($this->exitPressure[$exit->id]);
 
         return $transport;
     }
@@ -240,32 +243,11 @@ final class Manager
             return $paths[0];
         }
 
-        $now = ($this->now)();
-        // A cooling exit is skipped until its cooldown expires. When every
-        // exit is cooling the request still has to run, so the one that cools
-        // first wins: refusing to open a tunnel would be worse than a bad exit.
-        $usable = [];
-        foreach ($paths as $index => $path) {
-            $until = $this->exitPressure[$path->id]['cooling_until'] ?? null;
-            if ($until === null || $until <= $now) {
-                $usable[] = $index;
-            }
-        }
-        if ($usable === []) {
-            $earliest = 0;
-            $earliestUntil = INF;
-            foreach ($paths as $index => $path) {
-                $until = $this->exitPressure[$path->id]['cooling_until'] ?? 0.0;
-                if ($until < $earliestUntil) {
-                    $earliestUntil = $until;
-                    $earliest = $index;
-                }
-            }
-            $usable = [$earliest];
-        }
-
-        // How many warm tunnels already ride each exit: spreading means the
-        // least-used usable exit, never one another origin is already on.
+        // How many warm tunnels already ride each exit, and each exit's
+        // pressure: spreading means the least-used exit, and a pressured
+        // exit is passed over while any exit stands unpressured. When every
+        // exit is pressured the least-pressured wins: refusing to open a
+        // tunnel would be worse than a bad exit. No timers anywhere.
         $usage = array_fill(0, $count, 0);
         foreach ($this->tunnels as $row) {
             foreach ($paths as $index => $path) {
@@ -281,15 +263,14 @@ final class Manager
         // an emptied warm set fell straight back to preferredPath() and a
         // rotation changed nothing.
         $start = (int)array_search($this->config->preferredPath(), $paths, true);
-        $best = $usable[0];
+        $best = ($start + $this->rotationCursor) % $count;
         $bestScore = PHP_INT_MAX;
         for ($step = 0; $step < $count; $step++) {
             $index = ($start + $this->rotationCursor + $step) % $count;
-            if (!in_array($index, $usable, true)) {
-                continue;
-            }
-            if ($usage[$index] < $bestScore) {
-                $bestScore = $usage[$index];
+            $score = $usage[$index] * 1000
+                + (int)($this->exitPressure[$paths[$index]->id]['pressure'] ?? 0);
+            if ($score < $bestScore) {
+                $bestScore = $score;
                 $best = $index;
             }
         }
@@ -381,10 +362,11 @@ final class Manager
      * caller says "this exit answered nothing" and the library never asks why.
      * `$kind` is the caller's own label, carried into the rotation reason.
      *
-     * The exit that served `$origin` is put on cooldown for the rotation dwell,
-     * so {@see nextExit()} skips it even when the rotation itself is refused by
-     * the dwell. Reports for an origin with no warm tunnel are ignored: there
-     * is no exit to attribute them to.
+     * The exit that served `$origin` takes the pressure, so
+     * {@see nextExit()} passes it over for new tunnels even when the rotation
+     * itself is refused by the dwell. A successful open on that exit clears
+     * the pressure. Reports for an origin with no warm tunnel are ignored:
+     * there is no exit to attribute them to.
      *
      * @return bool true when the exit actually moved (rotation respects the dwell)
      */
@@ -394,9 +376,8 @@ final class Manager
             return false;
         }
         $exitId = $this->tunnels[$origin]['path']->id;
-        $row = $this->exitPressure[$exitId] ?? ['pressure' => 0, 'cooling_until' => null];
+        $row = $this->exitPressure[$exitId] ?? ['pressure' => 0];
         $row['pressure']++;
-        $row['cooling_until'] = ($this->now)() + $this->config->rotationDwellSeconds;
         $this->exitPressure[$exitId] = $row;
         $label = trim($kind) === '' ? 'empty' : $kind;
         return $this->rotate('pressure: ' . $label);
@@ -436,13 +417,8 @@ final class Manager
         }
         $pressure = [];
         foreach ($this->config->paths as $path) {
-            $row = $this->exitPressure[$path->id] ?? ['pressure' => 0, 'cooling_until' => null];
-            $until = $row['cooling_until'];
-            $pressure[$path->id] = [
-                'pressure' => $row['pressure'],
-                'cooling_until' => $until,
-                'cooling_s' => $until === null ? 0.0 : round(max(0.0, $until - $now), 3),
-            ];
+            $row = $this->exitPressure[$path->id] ?? ['pressure' => 0];
+            $pressure[$path->id] = ['pressure' => $row['pressure']];
         }
         return [
             'warm' => $warm,

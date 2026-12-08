@@ -107,21 +107,24 @@ last good snapshot served when the API fails, single-flight so a fleet of
 processes fetches once.
 
 `RotationLedger` decides what to do with it: each exit has a state, the evidence
-that moved it, a cooldown and a score. It rotates only on proof (a sustained
-shed window, repeated transport deaths), never on a credential refusal - a 407
-is a stop signal for the whole credential, and rotating a throttled credential
-across more hosts only lengthens the penalty - and it meters the fleet's logins
-and distinct servers per hour, because the provider meters authenticated
-sessions per credential.
+that moved it, and a score. It rotates only on proof (a sustained shed window,
+repeated transport deaths), never on a credential refusal, and it meters the
+fleet's logins and distinct servers per hour, because the provider meters
+authenticated sessions per credential. An exit held out on evidence returns
+only on evidence (a successful probe or a run of good reads) - nothing in this
+library rests, cools or penalises on a timer.
 
-## A refused login is an exit fact, not an account fact
+## A refused login (407) fails that request, nothing else
 
-`AuthPenalty` answers the question most proxy clients get wrong: a 407 follows
-the EXIT more often than the credential (measured: one client, one second, one
-exit serving while another refused). So one refusal rests one exit, and only a
-cluster of distinct exits refusing inside a window rests the credential, with an
-adaptive, capped window. Parking the whole fleet on a single exit's refusal is
-how a client manufactures its own outage.
+A 407 is recorded nowhere and remembered for nothing: no rest window, no
+credential penalty, no parked fleet. The request that hit it fails (or rides a
+warm tunnel that already stands), and the next request opens what it needs as
+usual. Measured on NordVPN, a 407 follows the EXIT more often than the
+credential (one client, one second, one exit serving while another refused),
+and the account's real limit is concurrent tunnels, not logins - so the shape
+that keeps 407 rare is architectural, not punitive: one process holds the
+tunnels, the concurrent-session gate caps how many stand open, and the exit
+set stays small enough that every member is known to serve.
 
 ## The rules it encodes
 

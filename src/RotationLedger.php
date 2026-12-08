@@ -11,15 +11,17 @@ namespace NordSingleEgress;
  * Why a ledger and not a counter: an exit is rotated out for a REASON (the
  * provider shed it, the tunnel died), and the same exit must not be rotated
  * back in a minute later, nor may two processes both decide to rotate. The
- * ledger keeps one row per exit (state, evidence, cooldowns) plus a rotation
+ * ledger keeps one row per exit (state, evidence) plus a rotation
  * ring so the fleet's session budget is bounded no matter how many workers
- * call it.
+ * call it. Nothing in here rests, cools or penalises on a timer: an exit
+ * is held out only on evidence and returns only on evidence.
  *
  * The rules encoded here are the measured ones:
- * - a shed is a property of the EXIT, not of the tunnel: it must cool;
- * - a credential refusal (407) is NOT a reason to rotate - rotating a
- *   throttled credential across more hosts is what turns a short penalty into
- *   a long one;
+ * - a shed is a property of the EXIT, not of the tunnel: the exit is held;
+ * - a credential refusal (407) changes NO state anywhere: it fails the
+ *   request that hit it, and that is all. Rotating a refused credential
+ *   across more hosts only spends more logins; resting it manufactures
+ *   an outage out of a one-request failure;
  * - the fleet may only open a bounded number of sessions per minute and may
  *   only touch a bounded number of distinct servers per hour, because the
  *   provider meters authenticated sessions per credential;
@@ -39,7 +41,7 @@ final class RotationLedger
     public const VERIFYING = 'verifying';
     public const WARM = 'warm';
     public const SERVING = 'serving';
-    public const COOLING = 'cooling';
+    public const HELD = 'held';
     public const RETIRED = 'retired';
 
     /** Sheds on ONE exit inside the window that prove it is being refused. */
@@ -47,8 +49,6 @@ final class RotationLedger
     public const SHED_WINDOW_S = 120;
     /** Consecutive transport failures that prove the tunnel is dead. */
     public const TRANSPORT_STRIKES = 3;
-    /** Rest after a shed or a dead tunnel before one rehab probe. */
-    public const COOLDOWN_S = 600;
     /** Minimum time an exit serves before it may be rotated out again. */
     public const DWELL_S = 300;
     /** Minimum gap between two rotations of the fleet. */
@@ -64,7 +64,7 @@ final class RotationLedger
     public const LOGIN_MIN_GAP_S = 3.0;
     /** Failed rehab probes before an exit is retired. */
     public const REHABS_MAX = 3;
-    /** Recovery evidence: good reads before a cooled exit is trusted again. */
+    /** Recovery evidence: good reads before a held exit is trusted again. */
     public const RECOVER_OK = 20;
     public const RECOVER_WINDOW_S = 120;
 
@@ -86,7 +86,6 @@ final class RotationLedger
     public function __construct(
         private readonly string $stateFile = '',
         private readonly int $shedLines = self::SHED_LINES,
-        private readonly int $cooldownS = self::COOLDOWN_S,
         private readonly int $dwellS = self::DWELL_S,
         private readonly int $rotationGapS = self::ROTATION_GAP_S,
         private readonly int $hardPerHour = self::ROTATIONS_HARD_PER_H,
@@ -116,7 +115,6 @@ final class RotationLedger
                 'last_ok' => 0.0,
                 'last_fail' => 0.0,
                 'ok_streak' => 0,
-                'cooldown_until' => 0.0,
                 'rehabs' => 0,
                 'verified_at' => 0.0,
                 'score' => 0.5,
@@ -128,8 +126,8 @@ final class RotationLedger
     /**
      * Record what an exit did.
      *
-     * A credential refusal (auth) never cools or rotates anything: it is the
-     * signal to STOP, and the caller must rest the whole credential.
+     * A credential refusal (auth) changes no state at all: no rest, no
+     * rotation, no memory. The request that hit it has already failed.
      */
     public function record(string $id, string $kind): void
     {
@@ -145,7 +143,7 @@ final class RotationLedger
                 $row['strikes'] = 0;
                 $row['sheds'] = 0;
                 $row['score'] = min(1.0, (float)$row['score'] * 0.9 + 0.1);
-                if ($row['state'] === self::COOLING && $row['ok_streak'] >= self::RECOVER_OK) {
+                if ($row['state'] === self::HELD && $row['ok_streak'] >= self::RECOVER_OK) {
                     $row['state'] = self::WARM;
                     $row['since'] = $now;
                     $row['rehabs'] = 0;
@@ -169,17 +167,15 @@ final class RotationLedger
                 }
                 $row['sheds'] = (int)$row['sheds'] + 1;
                 if ($row['sheds'] >= $this->shedLines) {
-                    $row['state'] = self::COOLING;
+                    $row['state'] = self::HELD;
                     $row['since'] = $now;
-                    $row['cooldown_until'] = $now + $this->cooldownS;
                     $row['sheds'] = 0;
                 }
             } else { // transport
                 $row['strikes'] = (int)$row['strikes'] + 1;
                 if ($row['strikes'] >= self::TRANSPORT_STRIKES) {
-                    $row['state'] = self::COOLING;
+                    $row['state'] = self::HELD;
                     $row['since'] = $now;
-                    $row['cooldown_until'] = $now + $this->cooldownS;
                     $row['strikes'] = 0;
                 }
             }
@@ -199,9 +195,8 @@ final class RotationLedger
                 $row['since'] = $now;
                 $row['score'] = min(1.0, (float)$row['score'] + 0.2);
                 $row['rehabs'] = 0;
-            } elseif ($row['state'] === self::COOLING) {
+            } elseif ($row['state'] === self::HELD) {
                 $row['rehabs'] = (int)$row['rehabs'] + 1;
-                $row['cooldown_until'] = $now + $this->cooldownS;
                 if ((int)$row['rehabs'] >= self::REHABS_MAX) {
                     $row['state'] = self::RETIRED;
                     $row['since'] = $now;
@@ -235,7 +230,9 @@ final class RotationLedger
         return $this->row($id);
     }
 
-    /** Is this exit usable right now (warm/serving and not cooling)? */
+    /** Is this exit usable right now (warm/serving)? Held and retired
+     * exits return only on evidence (a rehab probe or RECOVER_OK reads),
+     * never on a timer. */
     public function usable(string $id): bool
     {
         $row = $this->exits[$id] ?? null;
@@ -243,13 +240,7 @@ final class RotationLedger
             return false;
         }
         $state = (string)$row['state'];
-        if ($state === self::COOLING || $state === self::RETIRED) {
-            return false;
-        }
-        if ($state === self::WARM || $state === self::SERVING) {
-            return $this->clock() >= (float)$row['cooldown_until'];
-        }
-        return false;
+        return $state === self::WARM || $state === self::SERVING;
     }
 
     /** May the fleet open one more authenticated session now? */
@@ -281,8 +272,8 @@ final class RotationLedger
     /**
      * The exit to rotate OUT, or null when nothing justifies a rotation.
      *
-     * Only evidence rotates: a cooled exit, or a serving exit that has served
-     * past its dwell and is cooling. Never a single failure, never auth.
+     * Only evidence rotates: a held exit, or a serving exit that has served
+     * past its dwell and is held. Never a single failure, never auth.
      */
     public function rotationCandidate(): ?string
     {
@@ -300,7 +291,6 @@ final class RotationLedger
         foreach ($this->exits as $id => $row) {
             if ((string)$row['state'] === self::SERVING
                 && $now - (float)$row['since'] >= $this->dwellS
-                && $now >= (float)$row['cooldown_until']
                 && (int)$row['sheds'] >= $this->shedLines) {
                 return (string)$id;
             }
@@ -367,9 +357,8 @@ final class RotationLedger
             }
             if ($from !== '') {
                 $row = $this->row($from);
-                $row['state'] = self::COOLING;
+                $row['state'] = self::HELD;
                 $row['since'] = $now;
-                $row['cooldown_until'] = $now + $this->cooldownS;
                 $row['sheds'] = 0;
                 $this->exits[$from] = $row;
             }
