@@ -103,6 +103,7 @@ function config(array $paths, string $stateDir, array $overrides = []): Config
         (string)($overrides['login_gate_key'] ?? 'credential'),
         (int)($overrides['max_concurrent_sessions'] ?? 0),
         (int)($overrides['session_lease_seconds'] ?? 900),
+        (string)($overrides['rotation_mode'] ?? 'single'),
     );
 }
 
@@ -395,6 +396,31 @@ $handoff = $manager->handoff();
 check('handoff reports the warm origins', $handoff->warmCount() === 2);
 check('handoff budgets one window per origin', $handoff->warmupSeconds() === 120);
 check('handoff closes the tunnels', $manager->warmOrigins() === []);
+
+echo "manager: standby mode swaps with no new login\n";
+$stateDir = tmp_dir();
+$sbTransports = [];
+$sbManager = new Manager(
+    config([path('a1'), path('a2'), path('a3')], $stateDir, ['dwell' => 0, 'pin' => 'a1', 'rotation_mode' => 'standby', 'slots' => 4, 'max_concurrent_sessions' => 12]),
+    new LoginGate($stateDir, 10, 60),
+    static function () use (&$sbTransports): FakeTransport {
+        $t = new FakeTransport();
+        $sbTransports[] = $t;
+        return $t;
+    },
+);
+$sbManager->request('origin-a', 'GET', 'https://example.test/s1');
+$openedAfterFirst = count($sbTransports);
+check('standby opens one alternate beside the serving tunnel', $openedAfterFirst === 2,
+    (string)$openedAfterFirst);
+$sbManager->reportPressure('origin-a', 'empty');
+$openedAfterRotate = count($sbTransports);
+$sbManager->request('origin-a', 'GET', 'https://example.test/s2');
+check('standby rotation spends no new login (no new transport)',
+    count($sbTransports) === $openedAfterRotate,
+    'opened=' . count($sbTransports) . ' after-rotate=' . $openedAfterRotate);
+check('standby rotation keeps the origin warm', $sbManager->warmOrigins() === ['origin-a']);
+$sbManager->handoff();
 
 echo "manager: rotation moves the exit\n";
 $stateDir = tmp_dir();

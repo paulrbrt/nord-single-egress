@@ -143,7 +143,12 @@ set stays small enough that every member is known to serve.
    corrupt gate fails closed rather than admitting an extra tunnel.
 4. **Rotation is rare and measured.** It happens on pressure (two straight
    transport deaths, or an empty-answer wave you report) and never more often
-   than `rotation_dwell_seconds`.
+   than `rotation_dwell_seconds`. The consumer chooses the shape:
+   `rotation_mode: 'single'` (default) closes every tunnel on rotate;
+   `'standby'` keeps one pre-opened alternate tunnel per origin on a
+   different exit, so a rotation swaps to it with no new login and closes
+   only the pressured exit. Standby needs at least two exit paths and
+   session-cap headroom for serving + standby tunnels.
 5. **A handoff is declared, not discovered.** `handoff()` closes every tunnel,
    releases its lease and returns the warm-up cost. On a concurrency-gated
    account the successor pays one connection round trip per tunnel (~1 s for

@@ -4,6 +4,16 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-10
+
+### Added
+
+- **`rotation_mode: 'standby'`** (consumer choice, default `'single'`).
+  In standby mode the manager keeps one pre-opened alternate tunnel per
+  origin on a different exit, so `rotate()` swaps to it with no new
+  login and closes only the pressured exit's tunnels. Origins without
+  alternates fall back to close-and-reopen. Single mode is unchanged.
+
 ## [0.8.0] - 2026-12-08
 
 ### Removed (breaking)

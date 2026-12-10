@@ -38,6 +38,17 @@ final class Manager
     /** @var array<string, array{pressure: int}> keyed by exit id */
     private array $exitPressure = [];
 
+    /**
+     * STANDBY MODE: one pre-opened alternate tunnel PER SERVED ORIGIN,
+     * held ready on a different exit so a rotation swaps that origin to
+     * it with NO new login and closes only the pressured exit. A curl
+     * transport is bound to one proxy endpoint, so alternates are never
+     * shared across origins. Empty in single mode.
+     *
+     * @var array<string, array{transport: Transport, path: ExitPath, lease: ?string, opened: float}>
+     */
+    private array $standby = [];
+
     private int $rotations = 0;
 
     private int $rotationCursor = 0;
@@ -231,7 +242,123 @@ final class Manager
         // A successful open is the evidence that clears this exit's pressure.
         unset($this->exitPressure[$exit->id]);
 
+        // STANDBY MODE: keep one alternate tunnel per origin pre-opened on
+        // a different exit, so a later rotation swaps to it with no new
+        // login. Best-effort: a standby that fails to open degrades to
+        // single-mode rotation for that origin, never fails the request.
+        if ($this->config->rotationMode === 'standby') {
+            $this->openStandby($origin);
+        }
+
         return $transport;
+    }
+
+    /**
+     * Open this origin's standby alternate on the least-pressured exit
+     * that is not its serving tunnel's exit. Best-effort: returns false
+     * (no standby) when the cap or the gate refuses — rotation then
+     * falls back to the single-mode close-and-reopen for that origin.
+     */
+    private function openStandby(string $origin): bool
+    {
+        if (isset($this->standby[$origin]) || count($this->config->paths) < 2) {
+            return isset($this->standby[$origin]);
+        }
+        if (!isset($this->tunnels[$origin])) {
+            return false;
+        }
+        // Cap headroom: serving tunnels + all standbys must fit.
+        if ($this->config->maxConcurrentSessions > 0
+            && count($this->tunnels) + count($this->standby) + 1
+                > $this->config->maxConcurrentSessions) {
+            return false;
+        }
+        $servingExit = $this->tunnels[$origin]['path']->id;
+        $candidate = null;
+        foreach ($this->config->paths as $path) {
+            if ($path->id === $servingExit) {
+                continue;
+            }
+            if (isset($this->exitPressure[$path->id])) {
+                continue;
+            }
+            $candidate = $path;
+            break;
+        }
+        if ($candidate === null) {
+            return false;
+        }
+        $lease = null;
+        if ($this->sessionGate !== null) {
+            try {
+                $lease = $this->sessionGate->acquire($this->config->loginGateKey);
+            } catch (\Throwable) {
+                return false;
+            }
+        }
+        if ($this->config->loginLimit > 0) {
+            try {
+                $this->gate->acquire($this->config->loginGateKey);
+            } catch (\Throwable) {
+                if ($lease !== null) {
+                    $this->sessionGate?->release($lease, $this->config->loginGateKey);
+                }
+                return false;
+            }
+        }
+        $transport = null;
+        try {
+            $transport = ($this->factory)();
+            $transport->open($candidate);
+        } catch (\Throwable) {
+            if ($transport instanceof Transport) {
+                try {
+                    $transport->close();
+                } catch (\Throwable) {
+                }
+            }
+            if ($lease !== null) {
+                $this->sessionGate?->release($lease, $this->config->loginGateKey);
+            }
+            return false;
+        }
+        unset($this->exitPressure[$candidate->id]);
+        $this->standby[$origin] = [
+            'transport' => $transport,
+            'path' => $candidate,
+            'opened' => ($this->now)(),
+            'lease' => $lease,
+        ];
+        return true;
+    }
+
+    /** Close one origin's standby tunnel and release its lease. */
+    private function dropStandby(string $origin): void
+    {
+        if (!isset($this->standby[$origin])) {
+            return;
+        }
+        $row = $this->standby[$origin];
+        unset($this->standby[$origin]);
+        try {
+            $row['transport']->close();
+        } catch (\Throwable) {
+        }
+        if (($row['lease'] ?? null) !== null) {
+            try {
+                $this->sessionGate?->release((string)$row['lease'], $this->config->loginGateKey);
+            } catch (\Throwable) {
+                ++$this->releaseFailures;
+            }
+        }
+    }
+
+    /** Close every standby tunnel (rotation fallback, handoff, destruct). */
+    private function dropAllStandby(): void
+    {
+        foreach (array_keys($this->standby) as $origin) {
+            $this->dropStandby($origin);
+        }
     }
 
     /** Which exit a new tunnel should use. */
@@ -324,6 +451,7 @@ final class Manager
     public function __destruct()
     {
         try {
+            $this->dropAllStandby();
             foreach (array_keys($this->tunnels) as $origin) {
                 $this->dropTunnel($origin);
             }
@@ -333,10 +461,19 @@ final class Manager
     }
 
     /**
-     * Move the exit: close every tunnel and let the next request re-open.
+     * Move the exit.
      *
-     * Rate-limited by `rotationDwellSeconds`; a rotation inside the dwell is
-     * refused and reported instead of fighting the provider every second.
+     * SINGLE MODE (default): close every tunnel and let the next request
+     * re-open — one login per warm origin, spent at the gate's rate.
+     *
+     * STANDBY MODE: swap to the pre-opened alternate tunnel with NO new
+     * login. Only tunnels riding the pressured exit(s) close; tunnels on
+     * other exits keep serving. The standby slot refills lazily on the
+     * next successful open (see ensureTunnel).
+     *
+     * Rate-limited by `rotationDwellSeconds` in both modes; a rotation
+     * inside the dwell is refused and reported instead of fighting the
+     * provider every second.
      */
     public function rotate(string $reason = 'manual'): bool
     {
@@ -345,13 +482,78 @@ final class Manager
             && $now - $this->lastRotationAt < $this->config->rotationDwellSeconds) {
             return false;
         }
+        $hasStandby = false;
+        if ($this->config->rotationMode === 'standby') {
+            foreach ($this->standby as $sb) {
+                if ($sb['transport']->isOpen()) {
+                    $hasStandby = true;
+                    break;
+                }
+            }
+        }
+        if ($hasStandby) {
+            $this->rotateToStandby();
+            $this->rotations++;
+            $this->lastRotationAt = $now;
+            // Refill alternates lazily for origins still serving.
+            foreach (array_keys($this->tunnels) as $origin) {
+                $this->openStandby($origin);
+            }
+            return true;
+        }
         foreach (array_keys($this->tunnels) as $origin) {
             $this->dropTunnel($origin);
         }
+        $this->dropAllStandby();
         $this->rotationCursor++;
         $this->rotations++;
         $this->lastRotationAt = $now;
         return true;
+    }
+
+    /**
+     * Graceful swap: for each origin riding a pressured exit with a
+     * standby ready, promote its alternate to serving and close only the
+     * pressured tunnel. Origins without a standby (or unpressured) keep
+     * serving untouched; the next request on a swapped origin rides the
+     * alternate with no new login.
+     */
+    private function rotateToStandby(): void
+    {
+        $pressured = [];
+        foreach ($this->exitPressure as $exitId => $row) {
+            if ((int)($row['pressure'] ?? 0) > 0) {
+                $pressured[$exitId] = true;
+            }
+        }
+        foreach (array_keys($this->tunnels) as $origin) {
+            $row = $this->tunnels[$origin];
+            if (!isset($pressured[$row['path']->id])) {
+                continue;
+            }
+            $sb = $this->standby[$origin] ?? null;
+            if ($sb === null || !$sb['transport']->isOpen()) {
+                continue;
+            }
+            unset($this->standby[$origin]);
+            $oldLease = $row['lease'];
+            try {
+                $row['transport']->close();
+            } catch (\Throwable) {
+            }
+            if ($oldLease !== null) {
+                $this->sessionGate?->release((string)$oldLease, $this->config->loginGateKey);
+            }
+            $this->tunnels[$origin] = [
+                'transport' => $sb['transport'],
+                'path' => $sb['path'],
+                'opened' => $row['opened'],
+                'used' => ($this->now)(),
+                'strikes' => 0,
+                'lease' => $sb['lease'],
+            ];
+        }
+        $this->rotationCursor++;
     }
 
     /**
@@ -395,6 +597,7 @@ final class Manager
         foreach ($this->tunnels as $origin => $row) {
             $warm[] = ['origin' => $origin, 'exit' => $row['path']->label()];
         }
+        $this->dropAllStandby();
         foreach (array_keys($this->tunnels) as $origin) {
             $this->dropTunnel($origin);
         }

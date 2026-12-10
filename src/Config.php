@@ -49,6 +49,7 @@ final class Config
         public readonly string $loginGateKey = 'credential',
         public readonly int $maxConcurrentSessions = 0,
         public readonly int $sessionLeaseSeconds = 900,
+        public readonly string $rotationMode = 'single',
     ) {
         if ($paths === []) {
             throw new \InvalidArgumentException('at least one exit path is required');
@@ -74,6 +75,22 @@ final class Config
         if ($sessionLeaseSeconds < 3) {
             throw new \InvalidArgumentException(
                 'sessionLeaseSeconds must be >= 3 (a heartbeat needs room to run)'
+            );
+        }
+        // ROTATION MODE IS THE CONSUMER'S CHOICE, the library stays agnostic:
+        // 'single' closes every tunnel on rotate (today's behaviour);
+        // 'standby' keeps one pre-opened alternate tunnel ready so a
+        // rotation swaps to it with no new login. Standby needs headroom:
+        // serving tunnels (<= slots) plus one alternate must fit the cap.
+        if (!in_array($rotationMode, ['single', 'standby'], true)) {
+            throw new \InvalidArgumentException(
+                "rotationMode must be 'single' or 'standby', got \"{$rotationMode}\""
+            );
+        }
+        if ($rotationMode === 'standby' && count($paths) < 2) {
+            throw new \InvalidArgumentException(
+                'rotationMode standby requires at least two exit paths '
+                . '(a standby tunnel needs somewhere else to stand)'
             );
         }
         if ($maxConcurrentSessions > 0 && $slots > $maxConcurrentSessions) {
@@ -136,6 +153,7 @@ final class Config
             (string)($raw['login_gate_key'] ?? 'credential'),
             (int)($raw['max_concurrent_sessions'] ?? 0),
             (int)($raw['session_lease_seconds'] ?? 900),
+            (string)($raw['rotation_mode'] ?? 'single'),
         );
     }
 
