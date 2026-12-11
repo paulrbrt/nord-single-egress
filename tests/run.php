@@ -598,6 +598,34 @@ check('expired notes clear automatically and the exit serves again',
     end($walkTransports)->exit?->id === 'w3',
     'last=' . (end($walkTransports)->exit?->id ?? ''));
 
+// Dedicated IP and virtual-location catalogue rows never enter the walk:
+// the shared credential is refused there (407) by design.
+$stateDir = tmp_dir();
+file_put_contents($stateDir . '/egress-catalog.json', (string)json_encode([
+    'rows' => [
+        'aa1.nordvpn.com' => ['status' => 'online', 'load' => 0, 'dedicated' => true, 'virtual' => false],
+        'bb1.nordvpn.com' => ['status' => 'online', 'load' => 1, 'dedicated' => false, 'virtual' => true],
+        'cc1.nordvpn.com' => ['status' => 'online', 'load' => 9, 'dedicated' => false, 'virtual' => false],
+    ],
+    'fetched_at' => time(),
+    'digest' => 'seeded',
+    'etag' => null,
+]));
+$dedTransports = [];
+$dedManager = new Manager(
+    new Config([], $stateDir, $stateDir . '/egress.sock', 10.0, 0, 60, 0, 0, null, 'credential', 0, 900, 'user', 'pass'),
+    new LoginGate($stateDir, 10, 60),
+    static function () use (&$dedTransports): FakeTransport {
+        $t = new FakeTransport();
+        $dedTransports[] = $t;
+        return $t;
+    },
+);
+$dedManager->request('origin-a', 'GET', 'https://example.test/ded');
+check('dedicated and virtual catalogue rows are excluded from the walk',
+    end($dedTransports)->exit?->id === 'cc1',
+    'last=' . (end($dedTransports)->exit?->id ?? ''));
+
 echo "manager: rotation moves the exit\n";
 $stateDir = tmp_dir();
 $exits = [];
@@ -1289,7 +1317,8 @@ $calls = [];
 $fakeFetch = static function (string $url, ?string $etag, int $timeout) use (&$calls): array {
     $calls[] = [$url, $etag];
     return [200, (string)json_encode([
-        ['hostname' => 'uk2044.nordvpn.com', 'status' => 'online', 'load' => 20],
+        ['hostname' => 'uk2044.nordvpn.com', 'status' => 'online', 'load' => 20,
+         'groups' => [['title' => 'Dedicated IP']], 'specifications' => []],
         ['hostname' => 'uk2110.nordvpn.com', 'status' => 'online', 'load' => 35],
         ['hostname' => 'us8348.nordvpn.com', 'status' => 'offline', 'load' => 0],
         ['hostname' => '', 'status' => 'online'],
@@ -1307,6 +1336,9 @@ check('catalog: parses the provider rows', count($first['rows']) === 3, (string)
 check('catalog: keeps the status it was given',
     $first['rows']['us8348.nordvpn.com']['status'] === 'offline');
 check('catalog: drops rows with no hostname', !isset($first['rows']['']));
+check('catalog: a Dedicated IP group is flagged ineligible',
+    ($first['rows']['uk2044.nordvpn.com']['dedicated'] ?? null) === true
+    && ($first['rows']['uk2110.nordvpn.com']['dedicated'] ?? null) === false);
 check('catalog: sends the filter and the field selection',
     str_contains($calls[0][0], 'proxy_ssl') && str_contains($calls[0][0], 'fields%5Bhostname%5D'));
 check('catalog: writes a digest of the list', $first['digest'] !== '');

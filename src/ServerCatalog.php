@@ -42,6 +42,8 @@ final class ServerCatalog
             'fields[hostname]' => 'hostname',
             'fields[status]' => 'status',
             'fields[load]' => 'load',
+            'fields[groups]' => 'groups',
+            'fields[specifications]' => 'specifications',
         ],
         private $fetcher = null,
         private readonly float $timeoutSeconds = 30.0,
@@ -63,14 +65,21 @@ final class ServerCatalog
                 'fields[hostname]' => 'hostname',
                 'fields[status]' => 'status',
                 'fields[load]' => 'load',
+                'fields[groups]' => 'groups',
+                'fields[specifications]' => 'specifications',
             ],
         );
     }
 
     /**
-     * The catalog rows: hostname => ['status' => string, 'load' => int].
+     * The catalog rows: hostname => eligibility flags.
      *
-     * @return array{rows: array<string, array{status: string, load: int}>, stale: bool, fetched_at: int, digest: string}
+     * `dedicated` marks Dedicated IP servers, which refuse the shared
+     * service credential with 407 by design; `virtual` marks
+     * virtual-location servers, which exit elsewhere than their name
+     * claims. Candidate derivations must exclude both.
+     *
+     * @return array{rows: array<string, array{status: string, load: int, dedicated: bool, virtual: bool}>, stale: bool, fetched_at: int, digest: string}
      */
     public function servers(): array
     {
@@ -150,9 +159,23 @@ final class ServerCatalog
             if ($host === '') {
                 continue;
             }
+            $groupTitles = [];
+            foreach ((array)($server['groups'] ?? []) as $group) {
+                if (is_array($group)) {
+                    $groupTitles[] = (string)($group['title'] ?? '');
+                }
+            }
+            $specIds = [];
+            foreach ((array)($server['specifications'] ?? []) as $spec) {
+                if (is_array($spec)) {
+                    $specIds[] = (string)($spec['identifier'] ?? '');
+                }
+            }
             $rows[$host] = [
                 'status' => strtolower((string)($server['status'] ?? 'unknown')),
                 'load' => (int)($server['load'] ?? 0),
+                'dedicated' => in_array('Dedicated IP', $groupTitles, true),
+                'virtual' => in_array('virtual_location', $specIds, true),
             ];
         }
         if ($rows === []) {

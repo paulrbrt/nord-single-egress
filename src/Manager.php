@@ -601,6 +601,12 @@ class Manager
             if (!is_array($info) || (($info['status'] ?? '') !== 'online')) {
                 continue;
             }
+            // Dedicated IP servers refuse the shared credential (407) by
+            // design and virtual-location servers exit elsewhere than
+            // their name claims; neither is a usable candidate.
+            if (!empty($info['dedicated']) || !empty($info['virtual'])) {
+                continue;
+            }
             if (!preg_match('/^([a-z]{2}[0-9]+)\.nordvpn\.com$/', (string)$host, $m)) {
                 continue;
             }
