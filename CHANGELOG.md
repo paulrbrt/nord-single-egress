@@ -4,6 +4,23 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-11
+
+### Added
+
+- **Server selection is the consumer's policy.** `Manager` is no longer
+  final, and the choices it used to bake in are protected hooks:
+  `candidatePaths()` (the exits new tunnels may use, in preference
+  order), `excludedServerIds()` (exits the consumer excludes from its
+  own evidence, e.g. chronic shedders), `pickExit()` (which candidate a
+  new tunnel uses) and `pickStandby()` (which candidate a standby uses).
+  The defaults reproduce the historical behaviour exactly (least-used,
+  then least-pressured, walking from the pin plus the rotation cursor;
+  first unpressured non-serving exit for standbys), so existing
+  consumers are unaffected. A consumer that has learned better bands
+  overrides the hooks in a subclass; the library itself never chooses
+  servers beyond those defaults.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added

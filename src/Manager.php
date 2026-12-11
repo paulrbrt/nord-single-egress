@@ -29,8 +29,17 @@ namespace NordSingleEgress;
  *   pressured exit clears its pressure. Nothing rests on a timer.
  * - **Handoff is explicit.** The process can hand over with a declared warm
  *   budget instead of dying cold.
+ *
+ * Server selection is the CONSUMER's policy, never the library's: which
+ * exits are candidates, which are excluded, and which one a new tunnel (or
+ * a standby) uses are the protected hooks candidatePaths(),
+ * excludedServerIds(), pickExit() and pickStandby(). The defaults below
+ * reproduce the historical behaviour (least-used, then least-pressured,
+ * walking from the pin); a consumer that has learned some servers always
+ * shed overrides excludedServerIds() from its own ledger and this class
+ * never chooses a server on its own initiative beyond those defaults.
  */
-final class Manager
+class Manager
 {
     /** @var array<string, array{transport: Transport, path: ExitPath, opened: float, used: float, strikes: int, lease: ?string}> */
     private array $tunnels = [];
@@ -254,15 +263,16 @@ final class Manager
     }
 
     /**
-     * Open this origin's standby alternate on the least-pressured exit
-     * that is not its serving tunnel's exit. Best-effort: returns false
-     * (no standby) when the cap or the gate refuses — rotation then
-     * falls back to the single-mode close-and-reopen for that origin.
+     * Open this origin's standby alternate on the exit pickStandby()
+     * chooses (not the serving tunnel's exit, unpressured by default).
+     * Best-effort: returns false (no standby) when the cap or the gate
+     * refuses — rotation then falls back to the single-mode
+     * close-and-reopen for that origin.
      */
     private function openStandby(string $origin): bool
     {
-        if (isset($this->standby[$origin]) || count($this->config->paths) < 2) {
-            return isset($this->standby[$origin]);
+        if (isset($this->standby[$origin])) {
+            return true;
         }
         if (!isset($this->tunnels[$origin])) {
             return false;
@@ -274,17 +284,15 @@ final class Manager
             return false;
         }
         $servingExit = $this->tunnels[$origin]['path']->id;
-        $candidate = null;
-        foreach ($this->config->paths as $path) {
-            if ($path->id === $servingExit) {
-                continue;
-            }
-            if (isset($this->exitPressure[$path->id])) {
-                continue;
-            }
-            $candidate = $path;
-            break;
+        $candidates = $this->candidatePaths();
+        if (count($candidates) < 2) {
+            return false;
         }
+        $pressureById = [];
+        foreach ($candidates as $path) {
+            $pressureById[$path->id] = (int)($this->exitPressure[$path->id]['pressure'] ?? 0);
+        }
+        $candidate = $this->pickStandby($candidates, $servingExit, $pressureById);
         if ($candidate === null) {
             return false;
         }
@@ -361,48 +369,123 @@ final class Manager
         }
     }
 
-    /** Which exit a new tunnel should use. */
-    private function nextExit(): ExitPath
+    /**
+     * The exits new tunnels may use, in preference order: the configured
+     * paths minus excludedServerIds(). Consumer-overridable inclusion
+     * policy; the default configured set is the historical behaviour.
+     *
+     * @return list<ExitPath>
+     */
+    protected function candidatePaths(): array
     {
-        $paths = $this->config->paths;
-        $count = count($paths);
-        if ($count === 1) {
-            return $paths[0];
+        $excluded = $this->excludedServerIds();
+        if ($excluded === []) {
+            return $this->config->paths;
         }
+        return array_values(array_filter(
+            $this->config->paths,
+            static fn (ExitPath $p): bool => !in_array($p->id, $excluded, true),
+        ));
+    }
 
-        // How many warm tunnels already ride each exit, and each exit's
-        // pressure: spreading means the least-used exit, and a pressured
-        // exit is passed over while any exit stands unpressured. When every
-        // exit is pressured the least-pressured wins: refusing to open a
-        // tunnel would be worse than a bad exit. No timers anywhere.
-        $usage = array_fill(0, $count, 0);
-        foreach ($this->tunnels as $row) {
-            foreach ($paths as $index => $path) {
-                if ($path->id === $row['path']->id) {
-                    $usage[$index]++;
-                    break;
-                }
-            }
+    /**
+     * Server ids excluded from new tunnels, in the consumer's own terms
+     * (for example exits its ledger proves shed every time). The library
+     * keeps no such list of its own: exclusion is application knowledge.
+     *
+     * @return list<string>
+     */
+    protected function excludedServerIds(): array
+    {
+        return [];
+    }
+
+    /**
+     * Which candidate a new tunnel uses. Default: least-used exit, then
+     * least-pressured, walking from the pin plus the rotation cursor —
+     * spreading means the least-used exit, and a pressured exit is
+     * passed over while any exit stands unpressured. When every exit is
+     * pressured the least-pressured wins: refusing to open a tunnel
+     * would be worse than a bad exit. No timers anywhere. A consumer
+     * overrides this to impose its own order (freshest-validated,
+     * round-robin, provider-reported health, ...).
+     *
+     * @param list<ExitPath> $candidates
+     * @param array<string, int> $usageById warm tunnels per exit id
+     * @param array<string, int> $pressureById pressure reports per exit id
+     */
+    protected function pickExit(array $candidates, array $usageById, array $pressureById): ?ExitPath
+    {
+        $count = count($candidates);
+        if ($count === 0) {
+            return null;
         }
-
         // The pin decides where the first tunnel lands; the rotation cursor
         // decides where the next one lands after rotate(). Without the cursor
         // an emptied warm set fell straight back to preferredPath() and a
         // rotation changed nothing.
-        $start = (int)array_search($this->config->preferredPath(), $paths, true);
+        $start = array_search($this->config->preferredPath(), $candidates, true);
+        $start = $start === false ? 0 : (int)$start;
         $best = ($start + $this->rotationCursor) % $count;
         $bestScore = PHP_INT_MAX;
         for ($step = 0; $step < $count; $step++) {
             $index = ($start + $this->rotationCursor + $step) % $count;
-            $score = $usage[$index] * 1000
-                + (int)($this->exitPressure[$paths[$index]->id]['pressure'] ?? 0);
+            $score = ($usageById[$candidates[$index]->id] ?? 0) * 1000
+                + ($pressureById[$candidates[$index]->id] ?? 0);
             if ($score < $bestScore) {
                 $bestScore = $score;
                 $best = $index;
             }
         }
+        return $candidates[$best];
+    }
 
-        return $paths[$best];
+    /**
+     * Which candidate a standby tunnel uses. Default: the first
+     * candidate that is not the serving exit and stands unpressured.
+     * Consumer-overridable like pickExit().
+     *
+     * @param list<ExitPath> $candidates
+     * @param array<string, int> $pressureById
+     */
+    protected function pickStandby(array $candidates, string $servingExitId, array $pressureById): ?ExitPath
+    {
+        foreach ($candidates as $path) {
+            if ($path->id === $servingExitId) {
+                continue;
+            }
+            if (($pressureById[$path->id] ?? 0) > 0) {
+                continue;
+            }
+            return $path;
+        }
+        return null;
+    }
+
+    /** Which exit a new tunnel should use. */
+    private function nextExit(): ExitPath
+    {
+        $candidates = $this->candidatePaths();
+        if ($candidates === []) {
+            // Every configured exit excluded by the consumer: the pin
+            // path is the only honest fallback (one login, no spread).
+            return $this->config->preferredPath();
+        }
+        if (count($candidates) === 1) {
+            return $candidates[0];
+        }
+        $usageById = [];
+        $pressureById = [];
+        foreach ($candidates as $path) {
+            $usageById[$path->id] = 0;
+            $pressureById[$path->id] = (int)($this->exitPressure[$path->id]['pressure'] ?? 0);
+        }
+        foreach ($this->tunnels as $row) {
+            if (isset($usageById[$row['path']->id])) {
+                $usageById[$row['path']->id]++;
+            }
+        }
+        return $this->pickExit($candidates, $usageById, $pressureById) ?? $candidates[0];
     }
 
     private function evictLeastRecentlyUsed(): void

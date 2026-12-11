@@ -440,6 +440,51 @@ check('rotate reports the move', $manager->rotate('regression') === true);
 $manager->request('origin-a', 'GET', 'https://example.test/after');
 check('after rotate the next exit differs from the pinned path', end($exits)->exit?->id === 'a2');
 
+echo "manager: selection policy is the consumer's (overridable hooks)\n";
+$stateDir = tmp_dir();
+$selExits = [];
+$selFactory = static function () use (&$selExits): FakeTransport {
+    $t = new FakeTransport();
+    $selExits[] = $t;
+    return $t;
+};
+$selManager = new class(
+    config([path('a1'), path('a2'), path('a3')], $stateDir, ['dwell' => 0, 'pin' => 'a1']),
+    new LoginGate($stateDir, 10, 60),
+    $selFactory,
+) extends Manager {
+    protected function excludedServerIds(): array
+    {
+        return ['a1'];
+    }
+};
+$selManager->request('origin-a', 'GET', 'https://example.test/sel1');
+check('consumer exclusion beats the pin (first tunnel avoids a1)',
+    end($selExits)->exit?->id === 'a2', (string)(end($selExits)->exit?->id ?? ''));
+$selManager->handoff();
+
+$stateDir = tmp_dir();
+$pickExits = [];
+$pickFactory = static function () use (&$pickExits): FakeTransport {
+    $t = new FakeTransport();
+    $pickExits[] = $t;
+    return $t;
+};
+$pickManager = new class(
+    config([path('a1'), path('a2'), path('a3')], $stateDir, ['dwell' => 0, 'pin' => 'a1']),
+    new LoginGate($stateDir, 10, 60),
+    $pickFactory,
+) extends Manager {
+    protected function pickExit(array $candidates, array $usageById, array $pressureById): ?ExitPath
+    {
+        return $candidates[count($candidates) - 1] ?? null;
+    }
+};
+$pickManager->request('origin-a', 'GET', 'https://example.test/sel2');
+check('consumer pickExit override chooses the exit',
+    end($pickExits)->exit?->id === 'a3', (string)(end($pickExits)->exit?->id ?? ''));
+$pickManager->handoff();
+
 echo "manager: one credential, one login window\n";
 $stateDir = tmp_dir();
 $gateClock = 1_000.0;
