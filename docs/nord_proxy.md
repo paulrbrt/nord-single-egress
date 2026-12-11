@@ -43,23 +43,23 @@ Build every client that way:
 2. **One login, many requests: multiplex.** Hold one connection pool for the whole workload and let requests ride warm tunnels, then make the library actually share them. In curl that is `CURLMOPT_PIPELINING = CURLPIPE_MULTIPLEX` on the multi handle plus `CURLOPT_HTTP_VERSION = CURL_HTTP_VERSION_2TLS` on each handle, `CURLOPT_PIPEWAIT = true` on each handle so libcurl waits for a multiplexable connection instead of racing fresh ones open, and `CURLMOPT_MAX_HOST_CONNECTIONS = 1` when one connection should carry a whole origin. Multiplexing over a proxy requires libcurl 8.0.0 or later — older versions stack connections instead of reusing them through a proxy (both cargo and composer ship version-gated workarounds for exactly this). The origin must speak HTTP/2 for this to take effect: an HTTP/1.1 origin still gets one connection per in-flight request, which is why the counter below is the acceptance test rather than the settings. In a library that hides curl, this is whatever enables HTTP/2 connection reuse (httpx does it by default over an `https://` proxy; `requests`/urllib3 do not multiplex and will open one connection per in-flight request).
 
    A pool only lives as long as the process that owns it. A request-per-process runtime such as PHP-FPM or CGI rebuilds the pool on every request; reuse inside one request is not enough for volume. See “PHP and stateless web runtimes”. Never size the pool above the credential budget: concurrent authenticated sessions are what the limiter counts.
-3. **Concurrency means distinct origins, not parallel requests.** Multiplexing shares one connection per origin: five distinct origins at once opened five connections and all five succeeded, and ten at once opened ten and returned nine 200s plus one origin 403. Parallel requests to the same origin are free; parallel requests to different origins are new sessions. Keep the number of origins in flight modest and fixed, and never let it be a function of how much work is waiting.
-4. **No dwell between waves — but bursts are counted, tunnels are not.** The measured 18-wide bursts back to back on one connection ran 0.82 s, 0.75 s, 0.80 s, 0.81 s with no failures, so a paced 0.2 s gap is not what keeps this transport healthy. What keeps it healthy is that the width is bounded in origins and the connection is reused. Start with a modest per-origin parallelism (a few dozen streams is well inside the measured range) and raise it only on measured success. Warning, measured live: 100-wide waves over one warm tunnel got the exit shed (empty 202s on every request) inside tens of minutes while narrow waves sustained the same workload for days — same tunnel, same login count. Providers count *requests*, not connections: multiplexing hides sessions, never request rate. Burst width is a provider-tolerance question, answered per provider by measurement, never by how much the tunnel can carry.
+3. **One handle serves every origin in turn.** A sequential handle carries all origins: each origin's tunnel is cached by the handle and reused when it returns to that origin (measured: 300 sequential requests across four hosts created 4 connections total, zero failures). Simultaneous origin tunnels are what cost — five origins at once under a multiplexing transport opened five connections and all five succeeded; ten at once returned nine 200s plus one origin 403. On a 3-logins-per-10-minutes account, simultaneous origins are logins the budget cannot afford. Keep the number of origins in flight modest and fixed — the shape that survives a 3-logins-per-10-minutes account is one sequential handle serving origins in turn, each origin's tunnel cached by the handle and reused on return — and never let it be a function of how much work is waiting: every tunnel held open at once is a login against that budget.
+4. **No dwell between waves — bursts on one connection are free, new tunnels are what is counted.** The measured 18-wide bursts back to back on one connection ran 0.82 s, 0.75 s, 0.80 s, 0.81 s with no failures, so a paced 0.2 s gap is not what keeps this transport healthy. What keeps it healthy is that the connection is reused and the wave width is bounded in the caller. Start narrow and raise only on measured success. Warning, measured live: 100-wide waves over one warm tunnel got the exit shed (empty 202s on every request) inside tens of minutes while narrow waves sustained the same workload for days — same tunnel, same login count. Two different meters run at once. The login budget counts *new tunnels* — 3 per 10 minutes per credential on the measured NordVPN account — and bursts riding one live connection spend none of it. The origin separately paces *request rate* per exit, so burst width stays a measured, bounded choice in the caller; it is answered per provider by measurement, never by how much the tunnel can carry.
 5. **Fail over once, in order.** One attempt per host, one pass per path, no repeats and no backoff. Giving up requires every configured path to have failed once.
 
    A path that lists two ports or two hosts is two servers. A refused login on the first must not be retried on the second; that is a replay of the same refused credential, not failover.
 6. **Treat a refused login as a stop signal, not a routing problem.** See the auth-refusal rule below.
-7. **Hold a failed path on evidence, never on a timer.** A path that fails everything is held out of fresh starts until a cheap probe succeeds - the hold ends on evidence, not after a wait. There is no cooldown window and no fail-fast rest state: a request that cannot be served fails as that request, and the next request tries what the evidence then supports.
+7. **Hold a failed path on evidence, never on a timer.** A path that fails everything is held out of fresh starts until a cheap probe succeeds - the hold ends on evidence, not after a wait. There is no cooldown window and no parked state: a request that cannot be served fails as that request, fast, and the next request tries what the evidence then supports.
 
 Everything else in this document — ports, certificates, wire protocol, server eligibility — is in service of those seven points. A client that follows the protocol sections and ignores this section will work in a single test and fail under load.
 
-One transport fact shapes all of this: on the HTTPS proxy a TLS session carries exactly one CONNECT tunnel. Writing a second CONNECT on the same session returns `400 Bad Request` and then nothing (`uk2561`). So "connection reuse" on the HTTPS proxy means reusing a *tunnel* for many requests to the same origin, and using one authenticated session per origin you talk to at the same time. Do not try to multiplex several origins down one CONNECT.
+One transport fact shapes all of this: on the HTTPS proxy a TLS session carries exactly one CONNECT tunnel. Writing a second CONNECT on the same session returns `400 Bad Request` and then nothing (`uk2561`). So "connection reuse" on the HTTPS proxy means reusing a *tunnel* for many requests to the same origin. A single sequential handle still serves many origins over time — each origin's tunnel is cached by the handle and reused when the handle returns to that origin — but do not hold several origins' tunnels open at once: every simultaneous tunnel is a login the account meters (3 per 10 minutes). Do not try to multiplex several origins down one CONNECT.
 
 ## The session limiter (why the one rule exists)
 
 The proxy runs its own per-credential session accounting. Responses carry `trailer: session_*` headers, and the official extension maps them to named limits: `session_limit_reached`, `session_rate_limit_reached`, and `session_connection_limit_reached`. When one trips, the user-facing error borrows the words "Too many connections or device limit reached … 10 devices …".
 
-Those words mislead. This accounting is not the NordVPN 10-device limit: proxy connections create no device registration, consume no VPN slot, and are metered whether or not the VPN app is connected. What the limiter meters is the session behaviour of one service credential — how many authenticated sessions it opens, how fast it opens them, and how many it holds at once.
+Both account limits are real and both bind. The proxy's session accounting meters the service credential — how many authenticated sessions it opens per window (3 logins per 10 minutes on the measured account), how fast, and how many it holds at once — and the account's 10-device cap bounds the total across every device and process sharing the account, the owner's own phone included. A tunnel held open anywhere spends from both. The working shape spends from neither, most of the time: one handle, pounded steadily, destroyed before its replacement is minted.
 
 | Client behaviour | Effect on the limiter |
 |---|---|
@@ -74,9 +74,9 @@ Those words mislead. This accounting is not the NordVPN 10-device limit: proxy c
 
 Separate the two failure classes. A 407 or SOCKS5 username/password rejection is Nord refusing the credential and trips the credential breaker. An origin `403`, empty `202`, or `429` is the target blocking or throttling the exit address; it is not a Nord auth failure and must not trip the credential breaker or send the client looking for another Nord host.
 
-There is no published threshold, and the counter's exact key (credential, source address, or both) is not public. Design as if every new authenticated session costs budget and every reused connection is free, because that is how the working clients behave. Keep one credential on one source address and one pinned server: the same service credential used from a second host or a second public address can look like credential sharing even when each client is individually well-behaved.
+The thresholds on the measured account are concrete: 3 logins per 10 minutes per credential, 10 concurrent devices per account. Design as if every new authenticated session costs budget and every reused connection is free, because that is how the working clients behave. Keep one credential on one source address and one pinned server at a time: the same service credential used from a second host or a second public address can look like credential sharing even when each client is individually well-behaved.
 
-If the client exposes response trailers, read the `session_*` headers on every response. Any `session_limit_reached`, `session_rate_limit_reached`, or `session_connection_limit_reached` is the same fact as a 407: that login was refused. It fails the request that hit it and changes nothing else - no rest, no parked credential. The fix is architectural (fewer simultaneous tunnels, one process holding them, a small known-good exit set), not a waiting period. Do not wait for the user-facing "device limit" wording.
+If the client exposes response trailers, read the `session_*` headers on every response. Any `session_limit_reached`, `session_rate_limit_reached`, or `session_connection_limit_reached` is the same fact as a 407: that login was refused because the window is spent. It fails the request that hit it and changes nothing else — no queue, no parked request, no sleep. The window slides on its own; the fix is architectural (one handle, pounded steadily, destroyed before its replacement is minted), never a client-side wait. Do not wait for the user-facing "device limit" wording.
 
 A full download of `https://api.nordvpn.com/v1/servers?limit=0` is 6,887 servers, 6,736 of them advertising `proxy_ssl`.
 
@@ -261,14 +261,14 @@ Build the transport once and reuse it for the whole workload. The checklist belo
 
 1. **One pool per workload, owned by one process.** Create one connection pool (one HTTP session object, one multi handle, one proxy agent) and route every request through it. When a multi handle or pool is closed and rebuilt per request or per wave, every rebuild mints fresh authenticated sessions. A pool lives inside one process: forked workers do not share it — eight forked workers are eight pools and eight times the authenticated sessions, no matter how well each pool is written. Either run the fetch in a single process with in-process concurrency, fetch in the parent before forking, or front the workers with a local relay that owns the one pool. Size the pool to the wave width plus a small reserve so finished tunnels return to the pool and the next wave reuses them, but never above the credential budget.
 2. **One path at a time.** Send a bulk call's whole request set out on a single path. If that call fails, retry the whole call on the next path in configured order. Do not spread one call's requests across servers round-robin: that is many simultaneous server sessions on one credential by construction.
-3. **Bounded origins, multiplexed streams, generous timeouts.** Cap the number of distinct origins in flight at a configured constant regardless of queue size, and let one connection carry as many parallel requests as the origin allows: with HTTP/2 multiplexing, 100 requests to one origin completed in 1.00 s on a single connection, while each additional origin costs another authenticated session. A wider set of origins does not finish a throttled workload sooner; it trips the limiter and finishes nothing. Pair the width with per-request timeouts that let slow-but-healthy requests finish: 30 seconds minimum for bulk calls, 60 seconds for the default, 20 seconds for the proxy connect. A short timeout is a churn amplifier — it turns slow answers into failures, failures into retries, and retries into fresh authenticated sessions, which is exactly the traffic the limiter counts.
+3. **Bounded origins, multiplexed streams, generous timeouts.** Cap the number of distinct origins in flight at a configured constant regardless of queue size, and let one connection carry as many parallel requests as the origin allows: with HTTP/2 multiplexing, 100 requests to one origin completed in 1.00 s on a single connection; on the one-handle shape, additional origins cost nothing — they ride the existing handle in turn, each reusing its cached tunnel. A wider set of origins does not finish a throttled workload sooner; it trips the limiter and finishes nothing. Pair the width with per-request timeouts that let slow-but-healthy requests finish: 30 seconds minimum for bulk calls, 60 seconds for the default, 20 seconds for the proxy connect. A short timeout is a churn amplifier — it turns slow answers into failures, failures into retries, and retries into fresh authenticated sessions, which is exactly the traffic the limiter counts.
 4. **One attempt per host.** No repeats, no backoff loops, no replaying the pending set host-by-host on a refusal. A failure fails that host and moves on; giving up requires every configured path to have failed once.
 5. **Evidence after total failure.** Record each path's outcome. A path whose last try failed everything is held out of fresh starts until a probe succeeds; a later success clears the mark. The record can live in a small state file shared across processes, so separate invocations share the evidence. Use an atomic read-modify-write lock. A 407/SOCKS refusal is recorded nowhere: it fails that request only - no credential-wide record, no rest window, no fail-fast state.
 6. **Probe the pinned path only.** A health check is one cheap request (one `ipinfo.io/json` style lookup) against the pinned server, at low frequency. Probe each unique pinned path once, not once per upstream group; cache the result for 30–60 seconds rather than opening a tunnel on every liveness ping. Stop the check on `proxy_auth`; do not probe the next group with the same refused credential. Never scan the whole server list as a health check: probing twenty servers mints twenty authenticated sessions and manufactures the very throttle the check is trying to measure. Failover candidates are verified once, when they are adopted — not on every cycle. Proxy health is not upstream health: an exit can answer `ipinfo` and still return origin `403`, `202`, or `429` for the target you care about. Probe the target separately when that distinction matters.
 7. **Explicit proxy type.** Set the proxy type from the URL scheme (`socks5h`, `socks5`, `https`, `http`) in code. Do not let a library guess from the hostname: a guessed type can silently become a local-DNS cleartext attempt, which fails differently and is hard to diagnose. `socks5h` resolves names at the exit, the way a phone on that exit resolves them.
 8. **Credentials in one place.** The transport reads the service username and password from configuration or environment, drops them from its own environment after reading, and never logs them, puts them on a command line, or varies them per request.
 9. **Routing is configuration.** Providers, hosts, countries, and credentials live in config entries — an ordered list of named paths — never in transport code. Swapping a server is a config edit; the code that builds proxy options from a path entry does not change.
-10. **Measure reuse.** Log the number of new connections and the number of requests. A phone-shaped workload has far more requests than new connections; a run where the two counts track each other is still minting a session per request, even if it appears to work. In PHP, `CURLINFO_NUM_CONNECTS` per transfer gives this directly. The acceptance number from the measurement above: six parallel same-origin requests must report `connects=1`, not 6. If it reports 6, multiplexing is off, and no amount of pooling will fix it.
+10. **Measure reuse.** Log the number of new connections and the number of requests. A phone-shaped workload has far more requests than new connections; a run where the two counts track each other is still minting a session per request, even if it appears to work. In PHP, `CURLINFO_NUM_CONNECTS` per transfer gives this directly. The acceptance number from the measurement above: six parallel same-origin requests must report `connects=1`, not 6. If it reports 6, multiplexing is off, and no amount of pooling will fix it. The one-handle invariant is stronger: any number of sequential requests across any origins on one handle reports new connections equal to the origins served (300 requests across four hosts: 4), never equal to the requests. If new connections track requests, a handle is being created per request and every one is a login against the budget.
 
 ### The auth-refusal rule
 
@@ -285,7 +285,7 @@ All three are `proxy_auth`, distinct from `dns_unresolved`, `connect_failed`, an
 - A single request stops on its first refusal. There is no usable result to preserve, so the next host or path is not tried.
 - In a wave, if every row is a refusal and nothing usable came back, **stop the whole operation**. If some rows are usable, finish those, mark the rest failed, and stop; do not replay the failed rows on the next path.
 - Never answer a refusal by rotating servers faster, widening concurrency, or fetching fresh recommendations.
-- There is no client cooldown to wait out and none is needed: after a refusal, send one probe against the pinned server when the next real request needs a tunnel. If it refuses, that request fails; ramp volume only after a probe succeeds.
+- A refusal means the login window is spent (3 per 10 minutes on the measured account). Nothing queues and nothing sleeps: that request fails as refused, the next real request mints when a slot is free — the window slides on its own — and volume ramps only after mints succeed again. Probing into a spent window only spends refusals.
 - A host that refused during a storm can be re-verified later, one host at a time, after a quiet period. Do not remove it from configuration permanently on the strength of one storm.
 
 Probing is itself a workload. Verify one candidate per attempt, space candidates by minutes, and do not run parallel A/B arms against one credential. A successful single probe authorizes a small ramp, not full volume. After a refusal, stop all probing until the credential has been quiet; a loop of "just one more check" is the same replay the auth rule forbids.
@@ -1201,12 +1201,12 @@ def build_session() -> requests.Session:
     proxy_url = PINNED_PROXY.replace(
         "://", f"://{quote(user, safe='')}:{quote(password, safe='')}@", 1)
     session.proxies = {"http": proxy_url, "https": proxy_url}
-    # Pool sized to the wave plus a small reserve, never above the
-    # credential budget (the wave itself stays 4–6 parallel requests on
-    # a single pinned SOCKS5 server). A wider pool does not fix a
-    # throttled credential — it only holds more sessions against the
-    # same limiter.
-    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=6)
+    # One connection, total. Every new connection is a login against a
+    # 3-per-10-minutes budget, so the session holds exactly one and rides
+    # it sequentially; rotation closes the session completely before a
+    # replacement opens. A wider pool does not fix a throttled credential
+    # — it only holds more sessions against the same limiter.
+    adapter = HTTPAdapter(pool_connections=1, pool_maxsize=1)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -1223,37 +1223,60 @@ def fetch_all(session: requests.Session, urls: list[str]) -> list[bytes]:
         except ProxyError as exc:
             if "407" in str(exc):
                 raise RuntimeError(
-                    "proxy_auth: service login refused; stop and cool down"
+                    "proxy_auth: service login refused; stop; the window slides on its own"
                 ) from exc
             raise
         if resp.status_code == 407:
             raise RuntimeError(
-                "proxy_auth: service login refused; stop and cool down")
+                "proxy_auth: service login refused; stop; the window slides on its own")
         resp.raise_for_status()
         out.append(resp.content)
     return out
 ```
 
-Set the pool size to about twice the intended wave width, cap parallel work in the caller, and close the session only when the workload ends. Creating a session, client, or tunnel inside a per-request helper recreates the per-request login churn this example exists to avoid. If the transport supports an address override, keep the proxy hostname in the URL for TLS verification and pin the resolved IPv4 underneath it; do not replace an HTTPS proxy hostname with an IP in the URL.
+Hold exactly one session with exactly one connection and ride it sequentially. Creating a session, client, or tunnel inside a per-request helper recreates the per-request login churn this example exists to avoid. On rotation, close the session completely first — then open its replacement; never two at once. If the transport supports an address override, keep the proxy hostname in the URL for TLS verification and pin the resolved IPv4 underneath it; do not replace an HTTPS proxy hostname with an IP in the URL.
 
 ## PHP and stateless web runtimes
 
 PHP's curl extension implements both transports, but the process model matters more than the language. Under PHP-FPM, CGI, or a typical shared host, each HTTP request is handled by a process that starts with no connection cache carried over from one request to the next. A pool built inside that request is real, but it is not shared across requests. Reusing connections only within a request still leaves one authenticated session per request when the client makes many small calls.
 
-Use these rules for PHP:
+One handle is the whole transport. The rules for PHP are just that sentence,
+applied:
 
-- Keep one `curl` easy handle per proxy for sequential requests. Call `curl_reset()` between requests; it clears options but keeps live connections, DNS state, and the connection cache. Do not call `curl_init()` and `curl_close()` per request.
-- Keep one `curl_multi` handle for the whole request or CLI run. A multi handle owns its connection cache; creating one per wave, per chunk, or per path rebuilds the pool and mints fresh sessions.
-- Set `CURLOPT_MAXCONNECTS` on the easy handle and `CURLMOPT_MAXCONNECTS` / `CURLMOPT_MAX_HOST_CONNECTIONS` on the multi handle once. Do not size the pool per wave.
-- Reserve a process connection budget, not a per-request budget. Hold the reservation for the request/worker lifetime and cap the pool to it. Releasing a slot after a wave while the tunnel remains open does not reduce the sessions Nord counts.
-- Multiple clients in one process (health, provider, helper) must share one reservation; a per-client cap multiplies the real session count.
-- Pin the proxy address with `CURLOPT_RESOLVE`, as described in the one-rule section.
-- Log `CURLINFO_NUM_CONNECTS` per transfer. A phone-shaped run has far more requests than new connections.
-- Do not use `pcntl_fork` workers for proxy work. Each child gets its own connection cache; eight workers are eight pools. A forked child inherits the descriptor table but not a shareable reservation; keep the proxy workload in one process. If web requests must share one pool, use a single CLI worker or a local relay that owns it.
-- For polling clients, cache or coalesce identical read-only responses for a few seconds. A 1.5-second poll is roughly 40 sessions per minute even at concurrency 1; a successful-read cache removes that churn without rejecting requests.
-- Move long or bursty work to a single CLI worker or a durable queue. An HTTP request that owns the workload couples client retries and request timeouts to proxy session churn.
-- A front proxy or gateway can end a long feed before PHP's own time limit does. That is a reason to run volume work in a CLI worker, not a reason to shorten the proxy timeout.
-- `curl_share_init()` with `CURL_LOCK_DATA_CONNECT` can share a connection cache between easy handles in one process. Test it with `CURLINFO_NUM_CONNECTS` before relying on it; persistent easy handles are the guaranteed shape.
+- **One easy handle per process per exit, pounded steadily.** Create it once
+  with `CURLOPT_PROXY`, `CURLOPT_PROXYUSERPWD`, `CURLOPT_PROXYTYPE` and
+  `CURLOPT_RESOLVE` set; between requests call `curl_reset()` (clears options,
+  keeps live connections, DNS state and the connection cache), set the URL,
+  execute. Every origin rides the same handle. Never `curl_init()` /
+  `curl_close()` per request, never a handle per origin.
+- **Rotation is destroy-then-mint.** On a shed signature or a dead handle,
+  close it completely — `curl_close()`, drop every reference — BEFORE creating
+  the replacement on the next exit. Two handles never exist at once, so the
+  login budget is spent on real events only (3 per 10 minutes), and the
+  latest connection is the only one there is.
+- **Every request goes straight in.** No queue, no admission wait: a request
+  takes the handle, or mints it when none exists. Requests serialize on the
+  one handle; request-rate pacing toward the origin lives in the caller
+  (bounded waves), never in handle creation.
+- **One process owns the handle.** Under PHP-FPM each request starts with an
+  empty cache — a pool built there is one login per request. Put the handle
+  in a single CLI worker or local relay (below) that outlives requests, and
+  never fork pool workers: eight children are eight handles, eight caches,
+  eight budgets. Multiple clients in one process (health, provider, helper)
+  share the one handle; a per-client handle multiplies the real count.
+- Pin the proxy address with `CURLOPT_RESOLVE`, as described in the one-rule
+  section.
+- Log `CURLINFO_NUM_CONNECTS` per transfer. Requests should outnumber new
+  connections by orders of magnitude; each new connection is a login.
+- For polling clients, cache or coalesce identical read-only responses for a
+  few seconds. A 1.5-second poll is roughly 40 sessions per minute in a
+  per-request pool; a successful-read cache removes that churn without
+  rejecting requests.
+- Move long or bursty work to the worker, not into a web request: an HTTP
+  request that owns the workload couples client retries and request timeouts
+  to handle churn, and a front proxy may end the feed before PHP's own limit
+  does. That is a reason to run volume work in the worker, not a reason to
+  shorten the proxy timeout.
 
 ### When the workload outlives one request
 
@@ -1278,8 +1301,9 @@ single authenticated pool on a host that gives you no daemon.
 
 It is one CLI process, started by cron, that binds a socket under your
 `state_dir` and serves callers concurrently. Callers never talk to the proxy
-directly; they talk to the socket. One process, one pin, one tunnel table —
-never one process per caller class, never per-request rotation across exits.
+directly; they talk to the socket. One process, one pin, one handle — never
+one process per caller class. A shed destroys the handle; the next request
+mints its replacement on the landing exit.
 
 Start it idempotently, so a scheduler can call it every minute and only the
 first call does anything. The library's own entry point already refuses a
@@ -1327,9 +1351,11 @@ while (true) {
 
 `fetch_through_proxy()` is the single-handle pattern at the end of this
 section: `curl_reset($ch)`, set the base options plus the URL, execute. The
-handle is never closed and never re-created, so its connection cache survives
-from one request to the next. That is the whole point: the login happens once
-per pooled connection, not once per web request.
+handle lives for the process lifetime — with one exception: rotation. On a
+shed, the worker closes the handle completely (`curl_close($ch)`, drop the
+reference) and only then creates its replacement on the landing exit. Never
+two handles at once: the login happens once per pooled connection, not once
+per web request, and a rotation spends exactly one.
 
 On the web side the client is thin:
 
@@ -1365,8 +1391,9 @@ timeout must sit under that in turn.
    not separate pools multiplied.
 3. **Recycle before the host's process cap.** Track uptime in the loop; when it
    nears the cap, spawn a replacement, wait until its socket answers, then
-   exit. Callers retry the same request id, so the handoff is a retry, not an
-   outage.
+   exit. The old handle is destroyed as the old process ends and the
+   successor mints exactly one, inside the same login rate. Callers retry
+   the same request id, so the handoff is a retry, not an outage.
 4. **Never fork the worker to make it concurrent.** A forked child gets its
    own connection cache and its own authenticated sessions, and a child that
    inherits a cross-process gate reservation must re-acquire one with a zero
@@ -1395,7 +1422,7 @@ $base = [
     CURLOPT_PROXYTYPE => CURLPROXY_SOCKS5_HOSTNAME,
     CURLOPT_RESOLVE => ["{$proxyHost}:{$proxyPort}:{$proxyIp}"],
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_MAXCONNECTS => 6, // keep this at or below the process reservation
+    CURLOPT_MAXCONNECTS => 6, // connection cache on the one handle
 ];
 
 function fetch($ch, array $base, string $url): string
@@ -1554,10 +1581,10 @@ Firefox can use the forwarder from setup 1. In Firefox's manual proxy form, set 
 | TLS error, hostname mismatch, curl status `000` | The host was `{id}.nordvpn.com`. The certificate is for `*.proxy.nordvpn.com`. |
 | TLS error against a private Nord CA | Port 443. On `ng13` that certificate was `CN=ng13.nordvpn.com`, issuer `CN=NordVPN CA12`. |
 | HTTP 407 | The password is not the service password, or the username is not the service username, or the server's groups include `Dedicated IP`. A 407 can also arrive as a normal response to an absolute-form HTTP request; treat the status code as auth regardless of whether curl reports an error. |
-| Failures mentioning "too many connections" or a device limit | The proxy's own per-credential session accounting (`trailer: session_*`), NOT the 10 VPN device slots. Too many tunnels stand open: close down to the pinned pair, reuse connections at capped width, and keep the exit set small. There is no cooldown to wait out - the limiter clears as tunnels close, and the next request opens what it needs. Rotating servers, widening concurrency, or moving the workload to another credential prolongs the pressure. |
+| Failures mentioning "too many connections", a device limit, or `session_*` trailers | Both account meters are spent: new tunnels are logins (3 per 10 minutes per credential) and open tunnels count against the 10-device cap. Close down to the one handle, pound it steadily, and destroy it completely before minting its replacement. The window slides on its own; nothing queues and nothing sleeps. Rotating servers without destroying first, widening concurrency, or moving the workload to another credential prolongs the pressure. |
 | Works in a single curl, flakes under load | Session churn: fresh authenticated sessions per request, per-call host choosing, a pool rebuilt per wave, forked workers each holding a private pool (forking defeats pooling — one process must own it), a health check scanning many servers, or a short per-request timeout turning slow waves into failures and retries. Pin one server, hold one pool in one process, cap the wave width, give waves generous timeouts, pace the waves, and probe the pinned path only. |
-| First calls succeed, later calls return 407 on every host | The credential is throttled, not the hosts. A login refused everywhere is an account-level signal: stop, cool down, and resume on the pinned server. Trying the remaining hosts only replays the refused login. A single host accepting during the burst does not prove the credential is healthy. |
-| SOCKS5 server rejects the username/password | The same event as HTTP 407: the credential was refused. Apply the auth-refusal rule — stop the operation and cool down instead of walking the SOCKS host list. |
+| First calls succeed, later calls return 407 on every host | The credential is throttled, not the hosts. A login refused everywhere is an account-level signal: stop, and let the next request mint when a slot frees — the window slides on its own — then resume on the pinned server. Trying the remaining hosts only replays the refused login. A single host accepting during the burst does not prove the credential is healthy. |
+| SOCKS5 server rejects the username/password | The same event as HTTP 407: the credential was refused. Apply the auth-refusal rule — stop the operation instead of walking the SOCKS host list. |
 | HTTP 403, 202-empty, or 429 from the origin on every exit | The origin is blocking or throttling the exit address. This is not the proxy credential limiter; rotating the credential does not fix it. Move to a different verified exit or wait. Keep it out of the `proxy_auth` count. |
 | One host accepts while several others refuse during a burst | A transient account-level storm, not proof that the remaining hosts are bad and not proof that the accepting host is healthy. Stop all work, rest the credential, then verify one host after a quiet period. |
 | The same hostname resolves to different addresses across runs | DNS rotation. Resolve once, verify the exit, and pin the address for the workload with `CURLOPT_RESOLVE` or `--resolve`. |

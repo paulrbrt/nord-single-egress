@@ -7,19 +7,18 @@ namespace NordSingleEgress;
 /**
  * Cross-process CONCURRENT-session gate.
  *
- * A VPN account is limited by how many tunnels may be OPEN at once, not by how
- * often it logs in. Measured on a NordVPN account (2026-12-03): 12 simultaneous
- * logins succeeded inside one second, 16 answered four refusals, 20 answered
- * eight - and a full minute of retries at any pace did not throttle. A
- * per-window login counter therefore models the wrong limit: it spends the
- * budget on healthy churn (reconnects, rotations, restarts) and then refuses
- * logins the account would have allowed.
+ * A VPN account has two limits, and both bind: how many tunnels may be OPEN
+ * at once (10 devices per NordVPN account, shared with the owner's own
+ * devices), and how often a credential may login (3 per 10 minutes). This
+ * gate models the first; {@see LoginGate} models the second. The Manager
+ * holds one handle ever, so within a process the concurrent cap binds only
+ * across processes — the lease is the fleet-wide count of live handles.
  *
- * This gate models the right one. A caller takes a LEASE before opening a
- * tunnel and releases it when the tunnel closes; the gate refuses only when
- * `limit` leases are live. Leases expire after `leaseSeconds` so a crashed
- * process cannot hold the fleet down - an expired lease is reaped on the next
- * acquire instead of needing an operator.
+ * A caller takes a LEASE before opening its handle and releases it when the
+ * handle is destroyed; the gate refuses only when `limit` leases are live.
+ * Leases expire after `leaseSeconds` so a crashed process cannot hold the
+ * fleet down - an expired lease is reaped on the next acquire instead of
+ * needing an operator.
  *
  * Storage is the same shape as LoginGate: an flock-serialised JSON file, so it
  * works across PHP processes, CLI daemons and scripts on one host.

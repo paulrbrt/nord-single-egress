@@ -38,8 +38,8 @@ function usage(int $code): never
 
       serve     run the single egress process (foreground; supervise it)
       request   one HTTP request through the running process
-      stats     warm tunnels, rotations, gate state
-      handoff   close every tunnel and report the successor's warm-up cost
+      stats     the warm handle, rotations, gate state
+      handoff   destroy the one handle and report the successor's warm-up cost
       rotate    move to another exit now (respects the dwell)
 
     Options
@@ -104,12 +104,15 @@ try {
         // SIGKILLs long-running CLIs gives no shutdown handler, so the graceful
         // handoff must happen first (the config value is the documented budget).
         $runtime = (int)($options['runtime'] ?? $config->handoffRuntimeSeconds);
-        // A rate gate exists only when the account has a login rate. With
-        // loginLimit 0 the Manager never acquires it; the object is still built
-        // because LoginGate rejects a limit below 1.
+        // The login gate is fail-fast (wait 0): this server is
+        // single-threaded, so a waiting acquire would freeze every client.
+        // A refused mint surfaces as GateBusy; the one-handle discipline is
+        // what keeps mints rare enough for the rate to hold. With
+        // loginLimit 0 the Manager never acquires it; the object is still
+        // built because LoginGate rejects a limit below 1.
         $manager = new Manager(
             $config,
-            new LoginGate($config->stateDir, max(1, $config->loginLimit), $config->loginWindowSeconds),
+            new LoginGate($config->stateDir, max(1, $config->loginLimit), $config->loginWindowSeconds, 0),
         );
         $server = new Server($manager, $config);
         // A host SIGTERM must run the loop's finally block (close tunnels,

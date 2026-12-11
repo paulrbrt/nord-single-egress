@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace NordSingleEgress;
 
 /**
- * The one process that owns the tunnels.
+ * The one process that owns the handle.
  *
  * It listens on a unix socket and answers JSON lines. Workers do not open
  * their own connections; they ask here. That is the whole single-device shape:
- * one process, one gate, one warm set — however many callers there are.
+ * one process, one gate, one handle — however many callers there are.
  *
  * One process serves MANY connections: the loop selects over the listener and
  * every accepted client, so a worker that holds its socket open between calls
@@ -98,7 +98,7 @@ final class Server
         /** @var array<int, array{stream: resource, buffer: string, out: string, partial_since: float, closing: bool}> $clients */
         $clients = [];
         try {
-            // Heartbeat interval: a third of the lease keeps idle warm tunnels
+            // Heartbeat interval: a third of the lease keeps the idle handle
             // counted by the concurrent gate (a lease that expires under an
             // OPEN tunnel would let another process exceed the cap).
             $heartbeatS = 0.0;
@@ -402,7 +402,7 @@ final class Server
         return match ($op) {
             'request' => $this->doRequest($args),
             'stats' => $this->manager->stats(),
-            // A handoff closes every tunnel: keeping the socket would leave
+            // A handoff destroys the one handle: keeping the socket would leave
             // the socket served by a cold process and block the successor with
             // AlreadyServed. The reply is written first, then the loop stops.
             'handoff' => $this->handoffAndStop(),
@@ -422,7 +422,7 @@ final class Server
     }
 
     /**
-     * Close every tunnel, report the warm-up cost, then let the loop exit so a
+     * Destroy the one handle, report the warm-up cost, then let the loop exit so a
      * successor can bind the socket.
      *
      * @return array<string, mixed>

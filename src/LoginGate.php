@@ -7,11 +7,13 @@ namespace NordSingleEgress;
 /**
  * Cross-process login gate.
  *
- * A single-device VPN account usually allows one login per window (NordVPN
- * calls this the "connection" limit and enforces it per credential). Every
- * process that wants to open a tunnel must come through here, or a fleet of
- * workers will each burn the budget and the account gets throttled or
- * penalised.
+ * A single-device VPN account meters logins per credential window (3 per
+ * 10 minutes on the measured NordVPN account). Every process that wants to
+ * mint a tunnel must come through here, or a fleet of workers will each burn
+ * the budget and the account gets throttled or penalised. The Manager holds
+ * one handle ever, so mints are rare by construction; this gate is the
+ * fail-fast backstop that keeps a shed storm from spending the window
+ * faster than it slides.
  *
  * The gate is a file lock plus a small JSON state file, so it works across
  * PHP processes, CLI daemons and independent scripts on one host:
@@ -40,9 +42,9 @@ final class LoginGate
      */
     public function __construct(
         private readonly string $stateDir,
-        private readonly int $limit = 1,
-        private readonly int $windowSeconds = 60,
-        private readonly int $waitSeconds = 300,
+        private readonly int $limit = 3,
+        private readonly int $windowSeconds = 600,
+        private readonly int $waitSeconds = 0,
         ?\Closure $now = null,
         ?\Closure $sleep = null,
     ) {
@@ -52,8 +54,8 @@ final class LoginGate
         if ($windowSeconds < 1) {
             throw new \InvalidArgumentException('windowSeconds must be >= 1');
         }
-        if ($waitSeconds < 1) {
-            throw new \InvalidArgumentException('waitSeconds must be >= 1');
+        if ($waitSeconds < 0) {
+            throw new \InvalidArgumentException('waitSeconds must be >= 0 (0 = fail fast, never wait)');
         }
         $this->now = $now ?? static fn (): float => microtime(true);
         $this->sleep = $sleep ?? static function (float $seconds): void {
@@ -65,6 +67,8 @@ final class LoginGate
 
     /**
      * Wait until a login slot is available, take it and record the stamp.
+     * With waitSeconds 0 this never sleeps: a full window is a GateBusy at
+     * once (the single-threaded server path; no request ever queues).
      *
      * @return float seconds spent waiting (0.0 when a slot was free)
      * @throws GateBusy when no slot frees up inside the wait budget
@@ -73,7 +77,10 @@ final class LoginGate
     {
         $started = ($this->now)();
         $deadline = $started + $this->waitSeconds;
-        $lock = $this->lock($key, $deadline);
+        // Fail-fast takes the lock with no waiting at all: contention is a
+        // GateBusy at once, never a sleep. A waiting gate bounds its lock
+        // wait by the same deadline as its slot wait.
+        $lock = $this->lock($key, $this->waitSeconds === 0 ? $started : $deadline);
 
         try {
             while (true) {
@@ -88,6 +95,13 @@ final class LoginGate
 
                 $oldest = min($stamps);
                 $wait = ($oldest + $this->windowSeconds) - $now;
+                if ($this->waitSeconds === 0) {
+                    throw new GateBusy(sprintf(
+                        'login gate %s: no slot (fail-fast, next in %.1fs)',
+                        $key,
+                        max(0.0, $wait),
+                    ));
+                }
                 if ($now + max(0.0, $wait) > $deadline) {
                     throw new GateBusy(sprintf(
                         'login gate %s: no slot inside %.1fs (next in %.1fs)',

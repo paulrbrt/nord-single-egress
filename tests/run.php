@@ -92,18 +92,12 @@ function config(array $paths, string $stateDir, array $overrides = []): Config
         (float)($overrides['timeout'] ?? 10.0),
         (int)($overrides['login_limit'] ?? 1),
         (int)($overrides['login_window'] ?? 60),
-        (int)($overrides['slots'] ?? (
-            (int)($overrides['max_concurrent_sessions'] ?? 0) > 0
-                ? min(8, (int)$overrides['max_concurrent_sessions'])
-                : 8
-        )),
-        (int)($overrides['handoff_runtime'] ?? 2700),
+        (int)($overrides['handoff_runtime'] ?? 0),
         (int)($overrides['dwell'] ?? 300),
         $overrides['pin'] ?? null,
         (string)($overrides['login_gate_key'] ?? 'credential'),
         (int)($overrides['max_concurrent_sessions'] ?? 0),
         (int)($overrides['session_lease_seconds'] ?? 900),
-        (string)($overrides['rotation_mode'] ?? 'single'),
     );
 }
 
@@ -137,6 +131,25 @@ check('a config without a budget gets the documented baseline',
     $baseline->requestTimeoutSeconds === Config::DEFAULT_REQUEST_TIMEOUT_S,
     (string)$baseline->requestTimeoutSeconds);
 check('the baseline is 60 s', Config::DEFAULT_REQUEST_TIMEOUT_S === 60.0);
+check('the login rate default is the account contract (3 per 600 s)',
+    $baseline->loginLimit === 3 && $baseline->loginWindowSeconds === 600);
+check('the session cap default is the account device cap (10)',
+    $baseline->maxConcurrentSessions === 10);
+check('no timer recycle by default', $baseline->handoffRuntimeSeconds === 0);
+check('the dwell and lease defaults',
+    $baseline->rotationDwellSeconds === 300 && $baseline->sessionLeaseSeconds === 900);
+$defaultManager = new Manager(
+    Config::fromArray([
+        'state_dir' => tmp_dir(),
+        'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
+    ]),
+    new LoginGate(tmp_dir(), 3, 600, 0),
+    static fn (): FakeTransport => new FakeTransport(),
+);
+$defaultManager->request('origin-a', 'GET', 'https://example.test/defaults');
+check('a manager built on library defaults holds exactly one lease',
+    ($defaultManager->stats()['sessions']['live'] ?? -1) === 1,
+    json_encode($defaultManager->stats()['sessions'] ?? null));
 $explicit = Config::fromArray([
     'state_dir' => $stateDir,
     'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
@@ -151,7 +164,7 @@ $defaults = array_map(
 check('the transport carries a connect/read baseline', $defaults[0] === true && $defaults[1] === true);
 
 echo "login gate\n";
-// A fake clock and sleep: acquire three slots at limit 1 / window 60.
+// A fake clock and sleep: acquire three logins at limit 1 / window 60.
 $clock = 1_000.0;
 $gate = new LoginGate(
     $stateDir,
@@ -171,7 +184,8 @@ $w3 = $gate->acquire('origin-a');
 check('first login is free', $w1 === 0.0, (string)$w1);
 check('second waits a window', abs($w2 - 60.0) < 0.01, (string)$w2);
 check('third waits two windows', abs($w3 - 60.0) < 0.01, (string)$w3);
-check('remaining is zero right after a free slot', $gate->remaining('origin-a') === 0.0 || $gate->remaining('origin-a') > 0.0);
+check('remaining reports the wait for the next slot', $gate->remaining('origin-a') === 60.0,
+    (string)$gate->remaining('origin-a'));
 
 $busyClock = 2_000.0;
 $busy = new LoginGate(
@@ -290,7 +304,7 @@ $sgate->release($l4, 'cred');
 $sgate->release($l5, 'cred');
 check('release brings the fleet back to zero', $sgate->status('cred')['live'] === 0);
 
-echo "session gate: two PROCESSES cannot exceed the limit\n";
+echo "session gate: the cap holds in one process and across processes\n";
 $sgateB = new SessionGate($stateDir, limit: 3, leaseSeconds: 60, waitSeconds: 0);
 $tokens = [];
 for ($i = 0; $i < 3; $i++) {
@@ -350,7 +364,7 @@ if (function_exists('pcntl_fork')) {
     check('three racing processes admit exactly the cap (2)', $winners === 2, (string)$winners);
 }
 
-echo "manager: reuse, slots, rotation, handoff\n";
+echo "manager: reuse, one handle, rotation, handoff\n";
 $stateDir = tmp_dir();
 $transports = [];
 $factory = static function () use (&$transports): FakeTransport {
@@ -359,7 +373,7 @@ $factory = static function () use (&$transports): FakeTransport {
     return $t;
 };
 $manager = new Manager(
-    config([path('a1'), path('a2')], $stateDir, ['slots' => 2, 'dwell' => 300]),
+    config([path('a1'), path('a2')], $stateDir, ['dwell' => 300]),
     new LoginGate($stateDir, 10, 60),
     $factory,
 );
@@ -372,14 +386,26 @@ check('two requests, one tunnel', count($transports[0]->requests) === 2);
 check('warm origins lists the origin', $manager->warmOrigins() === ['origin-a']);
 
 $manager->request('origin-b', 'GET', 'https://example.test/3');
-check('a second origin opens a second tunnel', count($transports) === 2);
+check('a second origin rides the same handle', count($transports) === 1);
 
 $manager->request('origin-c', 'GET', 'https://example.test/4');
-check('slots bound the warm set', count($manager->warmOrigins()) === 2, (string)count($manager->warmOrigins()));
-check('the evicted transport was closed', $transports[0]->isOpen() === false);
+check('every origin rides the one handle', count($transports) === 1
+    && $manager->warmOrigins() === ['origin-a', 'origin-b', 'origin-c'],
+    json_encode($manager->warmOrigins()));
+check('the handle stays open across origins', $transports[0]->isOpen() === true);
+
+for ($i = 1; $i <= 5; $i++) {
+    for ($j = 1; $j <= 4; $j++) {
+        $manager->request('origin-' . $i, 'GET', 'https://example.test/loop-' . $i . '-' . $j);
+    }
+}
+check('five more origins × four requests still ride the one handle',
+    count($transports) === 1 && $transports[0]->openedCount() === 1
+    && count($transports[0]->requests) === 24,
+    'requests=' . count($transports[0]->requests));
 
 $stats = $manager->stats();
-check('stats report the warm set', $stats['warm_count'] === 2);
+check('stats report the one warm handle', $stats['warm_count'] === 1);
 check('stats expose rotations', array_key_exists('rotations', $stats));
 
 $before = $manager->stats()['rotations'];
@@ -388,39 +414,126 @@ $second = $manager->rotate('test');
 check('first rotation is allowed', $first === true);
 check('a rotation inside the dwell is refused', $second === false);
 check('rotations counted once', $manager->stats()['rotations'] === $before + 1);
-check('rotation closes every tunnel', $manager->warmOrigins() === []);
+check('rotation destroys the handle', $manager->warmOrigins() === []
+    && $transports[0]->isOpen() === false);
 
 $manager->request('origin-a', 'GET', 'https://example.test/5');
 $manager->request('origin-b', 'GET', 'https://example.test/6');
 $handoff = $manager->handoff();
-check('handoff reports the warm origins', $handoff->warmCount() === 2);
-check('handoff budgets one window per origin', $handoff->warmupSeconds() === 120);
-check('handoff closes the tunnels', $manager->warmOrigins() === []);
+check('handoff reports the one warm handle', $handoff->warmCount() === 1);
+check('handoff budgets one paced batch', $handoff->warmupSeconds() === 60);
+check('handoff destroys the handle', $manager->warmOrigins() === []
+    && $transports[1]->isOpen() === false);
 
-echo "manager: standby mode swaps with no new login\n";
+echo "manager: one handle ever, destroy before mint\n";
+FakeTransport::reset();
 $stateDir = tmp_dir();
-$sbTransports = [];
-$sbManager = new Manager(
-    config([path('a1'), path('a2'), path('a3')], $stateDir, ['dwell' => 0, 'pin' => 'a1', 'rotation_mode' => 'standby', 'slots' => 4, 'max_concurrent_sessions' => 12]),
+$ohTransports = [];
+$ohManager = new Manager(
+    config([path('a1'), path('a2'), path('a3')], $stateDir, ['dwell' => 0, 'pin' => 'a1']),
     new LoginGate($stateDir, 10, 60),
-    static function () use (&$sbTransports): FakeTransport {
+    static function () use (&$ohTransports): FakeTransport {
         $t = new FakeTransport();
-        $sbTransports[] = $t;
+        $ohTransports[] = $t;
         return $t;
     },
 );
-$sbManager->request('origin-a', 'GET', 'https://example.test/s1');
-$openedAfterFirst = count($sbTransports);
-check('standby opens one alternate beside the serving tunnel', $openedAfterFirst === 2,
-    (string)$openedAfterFirst);
-$sbManager->reportPressure('origin-a', 'empty');
-$openedAfterRotate = count($sbTransports);
-$sbManager->request('origin-a', 'GET', 'https://example.test/s2');
-check('standby rotation spends no new login (no new transport)',
-    count($sbTransports) === $openedAfterRotate,
-    'opened=' . count($sbTransports) . ' after-rotate=' . $openedAfterRotate);
-check('standby rotation keeps the origin warm', $sbManager->warmOrigins() === ['origin-a']);
-$sbManager->handoff();
+$ohManager->request('origin-a', 'GET', 'https://example.test/o1');
+$ohManager->request('origin-b', 'GET', 'https://example.test/o2');
+$ohManager->request('origin-c', 'GET', 'https://example.test/o3');
+check('every origin rides the one handle', count($ohTransports) === 1);
+check('exactly one handle is open',
+    count(array_filter($ohTransports, static fn (FakeTransport $t): bool => $t->isOpen())) === 1);
+$ohManager->reportPressure('origin-a', 'empty');
+check('pressure destroys the handle completely', $ohTransports[0]->isOpen() === false);
+$ohManager->request('origin-a', 'GET', 'https://example.test/o4');
+check('the replacement mints only after the destroy', count($ohTransports) === 2
+    && $ohTransports[0]->isOpen() === false && $ohTransports[1]->isOpen() === true);
+check('the destroy precedes the mint and never two are open',
+    (FakeTransport::$events[1][0] ?? '') === 'close'
+    && (FakeTransport::$events[1][2] ?? -1) === 0
+    && (FakeTransport::$events[2][0] ?? '') === 'open'
+    && FakeTransport::$maxLive === 1,
+    json_encode(FakeTransport::$events));
+$ohManager->handoff();
+check('handoff destroys the last handle', $ohTransports[1]->isOpen() === false);
+
+// The account login rate caps mints inside one window across rotation:
+// with 3 per 600 s, the fourth mint is refused fail-fast, never queued.
+$stateDir = tmp_dir();
+$mbTransports = [];
+$mbSleeps = 0.0;
+$mbManager = new Manager(
+    config([path('a1'), path('a2')], $stateDir, ['login_limit' => 3, 'login_window' => 600, 'dwell' => 0]),
+    new LoginGate($stateDir, 3, 600, 0, null, static function (float $s) use (&$mbSleeps): void {
+        $mbSleeps += $s;
+    }),
+    static function () use (&$mbTransports): FakeTransport {
+        $t = new FakeTransport();
+        $mbTransports[] = $t;
+        return $t;
+    },
+);
+for ($i = 1; $i <= 3; $i++) {
+    $mbManager->request('origin-a', 'GET', 'https://example.test/m' . $i);
+    $mbManager->rotate('test');
+}
+$mintBlocked = false;
+try {
+    $mbManager->request('origin-a', 'GET', 'https://example.test/m4');
+} catch (\NordSingleEgress\GateBusy) {
+    $mintBlocked = true;
+}
+check('mints inside one window stop at the limit, fail-fast, never slept',
+    $mintBlocked && count($mbTransports) === 3 && $mbSleeps === 0.0,
+    'mints=' . count($mbTransports) . ' sleeps=' . $mbSleeps);
+
+// A successor on the same state shares the window: it mints one handle
+// after the handoff, spends inside the same login window, and stops there.
+$stateDir = tmp_dir();
+$succGate = new LoginGate($stateDir, 3, 600, 0);
+$succConfig = static fn (): Config => config(
+    [path('a1'), path('a2')], $stateDir,
+    ['login_limit' => 3, 'login_window' => 600, 'dwell' => 0],
+);
+$firstFactoryTransports = [];
+$first = new Manager(
+    $succConfig(),
+    $succGate,
+    static function () use (&$firstFactoryTransports): FakeTransport {
+        $t = new FakeTransport();
+        $firstFactoryTransports[] = $t;
+        return $t;
+    },
+);
+$first->request('origin-a', 'GET', 'https://example.test/h1');
+$succHandoff = $first->handoff();
+check('handoff declares one warm handle at the paced cost',
+    $succHandoff->warmCount() === 1 && $succHandoff->warmupSeconds() === 600
+    && $firstFactoryTransports[0]->isOpen() === false);
+$succTransports = [];
+$second = new Manager(
+    $succConfig(),
+    $succGate,
+    static function () use (&$succTransports): FakeTransport {
+        $t = new FakeTransport();
+        $succTransports[] = $t;
+        return $t;
+    },
+);
+$second->request('origin-a', 'GET', 'https://example.test/h2');
+$second->rotate('test');
+$second->request('origin-a', 'GET', 'https://example.test/h3');
+$second->rotate('test');
+$succBlocked = false;
+try {
+    $second->request('origin-a', 'GET', 'https://example.test/h4');
+} catch (\NordSingleEgress\GateBusy) {
+    $succBlocked = true;
+}
+check('the successor spends inside the same window and stops at the limit',
+    $succBlocked && count($succTransports) === 2,
+    'successor mints=' . count($succTransports));
 
 echo "manager: rotation moves the exit\n";
 $stateDir = tmp_dir();
@@ -501,7 +614,7 @@ $credentialGate = new LoginGate(
     },
 );
 $manager = new Manager(
-    config([path('a1'), path('a2')], $stateDir, ['slots' => 8]),
+    config([path('a1'), path('a2')], $stateDir),
     $credentialGate,
     static fn (): FakeTransport => new FakeTransport(),
 );
@@ -511,8 +624,8 @@ check('the first origin spends the credential window',
     (string)$manager->stats()['gate_wait_s']);
 $beforeSecond = $gateClock;
 $manager->request('origin-b', 'GET', 'https://example.test/2');
-check('a second origin waits on the same credential window',
-    abs(($gateClock - $beforeSecond) - 60.0) < 0.01,
+check('a second origin rides the handle — no second login, no wait',
+    $gateClock === $beforeSecond,
     (string)($gateClock - $beforeSecond));
 $gateConfig = config([path('a1')], tmp_dir());
 check('the gate is metered per credential by default', $gateConfig->loginGateKey === 'credential');
@@ -522,10 +635,10 @@ check('the gate key is configurable', Config::fromArray([
     'login_gate_key' => 'tenant-1',
 ])->loginGateKey === 'tenant-1');
 
-echo "manager: concurrent sessions are the real limit\n";
-// A concurrency-gated account must never be refused a login because of RATE:
-// after a churn of reconnects the next open succeeds immediately, while the
-// cap itself still holds.
+echo "manager: a cap held by another holder refuses typed\n";
+// One handle per process: the cap is a fleet-wide count of live handles.
+// This manager rides its single handle under the cap; a cap consumed by
+// another process refuses a fresh mint, typed, never queued.
 $cstate = tmp_dir();
 $cTransports = [];
 $cFactory = static function () use (&$cTransports): FakeTransport {
@@ -534,10 +647,7 @@ $cFactory = static function () use (&$cTransports): FakeTransport {
     return $t;
 };
 $cconfig = config([path('e1'), path('e2'), path('e3')], $cstate, [
-    'login_limit' => 0,           // no provider rate limit
-    // slots > cap is legitimate: the CAP is the hard bound and the pool
-    // cascades under it. Config validates coherence; this test proves it.
-    'slots' => 2,
+    'login_limit' => 0,           // this caller asserts no provider rate limit
     'max_concurrent_sessions' => 2,
     'session_lease_seconds' => 60,
 ]);
@@ -545,17 +655,18 @@ $rateGate = new LoginGate($cstate, limit: 1, windowSeconds: 60, waitSeconds: 1);
 $cm = new Manager($cconfig, $rateGate, $cFactory);
 $c1 = $cm->request('https://a.example/x', 'GET', 'https://a.example/x');
 $c2 = $cm->request('https://b.example/x', 'GET', 'https://b.example/x');
-check('two origins open two tunnels under a cap of two',
-    $c1->status === 200 && $c2->status === 200);
-// At the cap the manager frees its OWN least-recently-used tunnel first: a
-// bounded warm set must cascade instead of refusing a new origin.
+check('two origins ride one handle under a cap of two',
+    $c1->status === 200 && $c2->status === 200 && count($cTransports) === 1);
+// A third origin needs no second lease: the same handle
+// serves it, so the fleet count stays at one.
 $c3 = $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
-check('at the cap a new origin evicts the LRU and is served', $c3->status === 200);
+check('a third origin is served by the same handle',
+    $c3->status === 200 && count($cTransports) === 1);
 $stats = $cm->stats();
-check('the warm set stays at the cap', $stats['warm_count'] === 2, (string)$stats['warm_count']);
-check('stats report the live sessions', ($stats['sessions']['live'] ?? -1) === 2, json_encode($stats['sessions'] ?? null));
+check('exactly one warm handle', $stats['warm_count'] === 1, (string)$stats['warm_count']);
+check('stats report the live sessions', ($stats['sessions']['live'] ?? -1) === 1, json_encode($stats['sessions'] ?? null));
 
-// A cap consumed by ANOTHER process cannot be evicted away: the refusal must
+// A cap consumed by ANOTHER process cannot be freed from here: the refusal must
 // be typed, not swallowed. (Two leases taken outside this manager.)
 $cm->rotate('test'); // give this manager's leases back first
 $externGate = new SessionGate($cstate, limit: 2, leaseSeconds: 60, waitSeconds: 0);
@@ -563,7 +674,6 @@ $extA = $externGate->acquire('credential');
 $extB = $externGate->acquire('credential');
 $fastConfig = config([path('e1'), path('e2')], $cstate, [
     'login_limit' => 0,
-    'slots' => 2,
     'max_concurrent_sessions' => 2,
     'session_lease_seconds' => 60,
 ]);
@@ -586,8 +696,7 @@ $externGate->release($extB, 'credential');
 $cm->rotate('test');
 check('rotation releases every lease', ($cm->stats()['sessions']['live'] ?? -1) === 0);
 $c3 = $cm->request('https://c.example/x', 'GET', 'https://c.example/x');
-check('after rotation a fresh origin opens at once (no rate wait)', $c3->status === 200);
-check('a rate limit of 0 costs no wait on reconnect', true);
+check('a caller asserting no rate limit mints after rotation without gate refusal', $c3->status === 200);
 
 echo "manager: transport failure\n";
 $stateDir = tmp_dir();
@@ -602,7 +711,9 @@ $manager = new Manager(
     },
 );
 // One failure is retried on the SAME tunnel; the caller still gets the answer.
-$transports[0] ?? null;
+// (Reset after construction: reassigning $manager above destructed the prior
+// section's manager, whose close must not pollute this section's counters.)
+FakeTransport::reset();
 $manager->request('origin-a', 'GET', 'https://example.test/warm');
 $transports[0]->failures = 1;
 $response = $manager->request('origin-a', 'GET', 'https://example.test/retry');
@@ -615,6 +726,8 @@ $transports[0]->failures = 2;
 $recovered = $manager->request('origin-a', 'GET', 'https://example.test/recovered');
 check('a dead tunnel is replaced and the call recovers', $recovered->status === 200);
 check('the dead tunnel was replaced', count($transports) === 2, (string)count($transports));
+check('a death never leaves two handles open', FakeTransport::$maxLive === 1,
+    (string)FakeTransport::$maxLive);
 
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).
@@ -635,6 +748,32 @@ try {
     $death = true;
 }
 check('exhausted attempts surface the transport error', $death);
+
+echo "manager: a lost lease destroys the handle before re-minting\n";
+$stateDir = tmp_dir();
+$leaseClock = 1_000.0;
+$lcTransports = [];
+$lcManager = new Manager(
+    config([path('a1'), path('a2')], $stateDir, ['login_limit' => 0, 'dwell' => 0]),
+    new LoginGate($stateDir, 10, 60),
+    static function () use (&$lcTransports): FakeTransport {
+        $t = new FakeTransport();
+        $lcTransports[] = $t;
+        return $t;
+    },
+    null,
+    new SessionGate($stateDir, 10, 60, 0, static function () use (&$leaseClock): float {
+        return $leaseClock;
+    }),
+);
+$lcManager->request('origin-a', 'GET', 'https://example.test/l1');
+check('the minted handle holds a lease', count($lcTransports) === 1 && $lcTransports[0]->isOpen());
+$leaseClock = 2_000.0;
+check('heartbeat drops the handle whose lease expired',
+    $lcManager->heartbeat() === 1 && $lcTransports[0]->isOpen() === false);
+$lcManager->request('origin-a', 'GET', 'https://example.test/l2');
+check('exactly one replacement mints after lease loss',
+    count($lcTransports) === 2 && $lcTransports[1]->isOpen() === true);
 
 echo "manager: exit pressure, no timers\n";
 $stateDir = tmp_dir();
@@ -666,14 +805,16 @@ check('a pressured exit is passed over by the next tunnel', end($pressureTranspo
 check('a second report inside the dwell does not rotate', $manager->reportPressure('o2') === false);
 $stats = $manager->stats();
 check('a refused report still pressures its exit', ($stats['pressure']['a2']['pressure'] ?? 0) === 1);
-check('a report with no warm origin is ignored', $manager->reportPressure('nobody') === false);
+check('a report inside the dwell is refused, never queued', $manager->reportPressure('nobody') === false);
 
 $pressureClock = 5_031.0;
+$beforeMint = count($pressureTransports);
 $manager->request('o3', 'GET', 'https://example.test/3');
-check('after the dwell the less-used exit serves again', end($pressureTransports)->exit?->id === 'a1');
+check('after the dwell a request still rides the one live handle',
+    count($pressureTransports) === $beforeMint && end($pressureTransports)->exit?->id === 'a2');
 check('a fresh report rotates again', $manager->reportPressure('o3') === true);
 $manager->request('o4', 'GET', 'https://example.test/4');
-check('equal pressure falls to cursor order', end($pressureTransports)->exit?->id === 'a1');
+check('the less-pressured exit wins the mint', end($pressureTransports)->exit?->id === 'a1');
 check('a successful open clears the exit pressure',
     ($manager->stats()['pressure']['a1']['pressure'] ?? null) === 0);
 
@@ -805,7 +946,7 @@ if (!function_exists('pcntl_fork')) {
     echo "  skip: pcntl is not available, so the socket checks are skipped\n";
 } else {
     $stateDir = tmp_dir();
-    $cfg = config([path('a1')], $stateDir, ['slots' => 2]);
+    $cfg = config([path('a1')], $stateDir);
     $socketPath = $cfg->socketPath;
     $pid = pcntl_fork();
     if ($pid === 0) {
@@ -1218,10 +1359,16 @@ try {
     check('config: a blank login gate key is refused', true);
 }
 try {
-    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 0, 60, 8, 2700, 300, null, 'credential', 2, 2);
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 0, 300, null, 'credential', 2, 2);
     check('config: a lease shorter than the heartbeat floor is refused', false);
 } catch (\InvalidArgumentException) {
     check('config: a lease shorter than the heartbeat floor is refused', true);
+}
+try {
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 0, 300, null, 'credential', 10, 5);
+    check('config: a lease not exceeding the request timeout is refused', false);
+} catch (\InvalidArgumentException) {
+    check('config: a lease not exceeding the request timeout is refused', true);
 }
 
 echo "state files: corrupt state fails closed, never reads as empty\n";

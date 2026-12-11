@@ -2,8 +2,8 @@
 
 **One egress process for a single-device VPN account.** Every worker asks it
 for a request over a local socket; none of them opens its own tunnel. That is
-how a NordVPN-style account — one login per window, a hard cap on concurrent
-sessions — serves an entire fleet without getting throttled, penalised, or
+how a NordVPN-style account — 3 logins per 10 minutes, a 10-device concurrent
+cap — serves an entire fleet without getting throttled, penalised, or
 billed for extra devices.
 
 PHP 8.1+, `ext-curl`, no runtime dependencies. Composer-installable, and the
@@ -32,41 +32,40 @@ offline tests stand in for a VPN provider with a fake transport.
 
 ## The problem this solves
 
-A single-device VPN account gives you one credential and usually two limits:
+A single-device VPN account gives you one credential and two limits, both
+real:
 
-- **a session cap** — how many tunnels may be OPEN at once. This is the real
-  limit on a NordVPN account: **12 simultaneous tunnels measured** (12 opened
-  in under a second; 16 requests answered 4 refusals; 20 answered 8), and
-- **a login rate** — how many logins per window, on providers that enforce one.
-  **A NordVPN account measured on 2026-12-03 does NOT**: a full minute of logins
-  at any pace was not throttled. Do not configure a rate gate for an account
-  that has none: it spends the budget on healthy churn (reconnects, rotations,
-  restarts) and then refuses logins the account would have allowed.
+- **a login rate** — how many logins per window per credential. On the
+  measured NordVPN account: **3 logins per 10 minutes**. Every new tunnel is
+  a login; requests riding a live handle are free.
+- **a session cap** — how many tunnels may be OPEN at once across the whole
+  account: **10 devices**, shared with the owner's own devices. Opening more
+  is treated as account sharing.
 
-The old text here said "about one login per 60 seconds", and that was wrong for
-this provider and cost a fleet real logins. The two limits are modelled
-separately on purpose:
-
-- **a session cap** (a small number of concurrent tunnels; opening more is
-  treated as account sharing).
+The two limits are modelled separately on purpose, and the architecture keeps
+both nearly untouched: the Manager holds **one handle ever**, so request
+traffic spends no logins at all, and a mint happens only when no handle
+exists — first use, rotation, death — with the old handle destroyed before
+its replacement opens.
 
 The naive shape — each worker opens its own tunnel when it needs one — spends
 a login per worker, re-logs after every recycle, and walks straight into the
 cap. People then buy more devices, more accounts, or more proxies to get around
 a limit that is really an architecture problem.
 
-The shape that works is the one a phone uses: **one process holds the tunnels;
-everything else is a client of it.** Logins are metered in one place, warm
-tunnels are reused, and a restart hands over instead of starting cold.
+The shape that works is the one a phone uses: **one process holds the one
+handle; everything else is a client of it.** Logins are metered in one place,
+every origin rides the same handle, and a restart hands over instead of
+starting cold.
 
 ## What you get
 
 | Piece | What it does |
 |---|---|
-| `SessionGate` | **The concurrent-session limit**: a lease per OPEN tunnel, released when it closes, reaped when a process dies. Use this when the account is limited by simultaneous tunnels (it usually is). |
-| `LoginGate` | Cross-process **rate** gate: at most `login_limit` logins per `login_window_seconds`, enforced with `flock` + a state file. Only for providers that actually rate-limit logins (`login_limit: 0` disables it). |
-| `Manager` | Owns the warm tunnels. Reuses a warm tunnel for its origin, bounds the set to `slots` with LRU eviction, rotates on pressure, and performs a declared handoff. |
-| `CurlTransport` | The real network transport: one reusable curl handle per tunnel, keep-alive, proxy credential, HTTP/2. |
+| `SessionGate` | **The concurrent-session limit**: a lease on the one live handle per process, released when the handle is destroyed, reaped when a process dies. Bounds live handles across processes to the account cap. |
+| `LoginGate` | Cross-process **rate** gate: at most `login_limit` logins per `login_window_seconds`, enforced with `flock` + a state file. Fail-fast in the serving path — a spent window is a `GateBusy`, never a queue (`login_limit: 0` disables it). |
+| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit; handoff declares its paced cost. |
+| `CurlTransport` | The real network transport: the one reusable curl handle, keep-alive, proxy credential, HTTP/2. |
 | `Server` / `Client` | A unix-socket JSON-line protocol. A worker can be restarted freely — it never held a tunnel. |
 | `bin/nord-egress` | `serve`, `request`, `stats`, `handoff`, `rotate`. |
 
@@ -128,33 +127,26 @@ set stays small enough that every member is known to serve.
 
 ## The rules it encodes
 
-1. **A login is spent only when a tunnel is actually needed.** There is no
-   timer that logs in: the concurrent-session gate hands out a LEASE per open
-   tunnel and gives it back when the tunnel closes, so churn (reconnects,
-   rotations, recycles) costs no session at all. On an account with a login
-   RATE, `LoginGate` is the other half and is spent *before* the open — a failed
-   open still costs what the provider saw.
-2. **Reuse beats re-open.** A request to an origin with a warm tunnel rides it.
-   Fresh tunnels are for new origins and for rotations only.
-3. **A bound, not a pile.** `slots` caps the warm set and
-   `max_concurrent_sessions` caps the OPEN tunnels (a lease per open tunnel). At
-   the cap the least-recently-used tunnel is closed before a new one opens, so
-   the account's session limit is respected in the normal path and a stale or
-   corrupt gate fails closed rather than admitting an extra tunnel.
-4. **Rotation is rare and measured.** It happens on pressure (two straight
-   transport deaths, or an empty-answer wave you report) and never more often
-   than `rotation_dwell_seconds`. The consumer chooses the shape:
-   `rotation_mode: 'single'` (default) closes every tunnel on rotate;
-   `'standby'` keeps one pre-opened alternate tunnel per origin on a
-   different exit, so a rotation swaps to it with no new login and closes
-   only the pressured exit. Standby needs at least two exit paths and
-   session-cap headroom for serving + standby tunnels.
-5. **A handoff is declared, not discovered.** `handoff()` closes every tunnel,
-   releases its lease and returns the warm-up cost. On a concurrency-gated
-   account the successor pays one connection round trip per tunnel (~1 s for
-   the measured 12, `Handoff::parallel`) instead of one login window; on a
-   rate-gated one it is `warm_origins × login window`. A recycle is a planned,
-   priced event.
+1. **A login is spent only when no handle exists.** There is no timer that
+   logs in: a mint takes the session lease and the login gate first, so a
+   failed open still costs what the provider saw, and healthy traffic on the
+   live handle costs nothing at all.
+2. **Reuse beats re-open.** Every origin rides the one live handle. Fresh
+   handles are for first use, rotations and deaths only.
+3. **One handle, never two.** Rotation, death, lease loss and handoff all
+   destroy the handle completely — close, lease release, state dropped —
+   before anything opens its replacement; the latest connection is the
+   only one that exists.
+4. **Rotation is immediate and measured.** It happens on the first shed
+   signal (two straight transport deaths, or an empty-answer wave you
+   report): the handle is destroyed and the next request mints on the
+   landing exit. `rotation_dwell_seconds` paces rotations so a shedding
+   fleet cannot spin mints; it never delays a request. Which exit a mint
+   lands on is consumer policy (`candidatePaths()`, `excludedServerIds()`,
+   `pickExit()`).
+5. **A handoff is declared, not discovered.** `handoff()` destroys the one
+   handle and returns the warm-up cost: one login, paced at the account
+   rate, never a parallel burst. A recycle is a planned, priced event.
 
 ## Observability
 
@@ -165,36 +157,36 @@ production:
 {
   "warm": [{"origin": "https://api.example.com", "exit": "nord=us-miami", "age_s": 412.7, "strikes": 0}],
   "warm_count": 1,
-  "slots": 8,
   "rotations": 2,
   "gate_wait_s": 0.0,
-  "sessions": {"limit": 10, "live": 2, "free": 8, "leases": []}
+  "sessions": {"limit": 10, "live": 1, "free": 9, "leases": []}
 }
 ```
 
 `handoff()` returns the successor's bill before you pay it:
 
 ```json
-{"warm_origins": 3, "warmup_budget_s": 180, "warm": [...]}
+{"warm_origins": 1, "warmup_budget_s": 600, "warm": [...]}
 ```
 
 ## What this library deliberately does not decide
 
 It moves bytes through one exit. It has no opinion about your application:
 
-- **No budgets by default.** `request_timeout_seconds` is required, and a request
-  with no timeout is refused rather than silently given one. Tuning a timeout is
-  a configuration change in your project, never an edit to egress code — which
-  is the point of keeping the two separate.
+- **Budgets are baselines.** `request_timeout_seconds` defaults to the
+  documented 60 s baseline (`Config::DEFAULT_REQUEST_TIMEOUT_S`), overridable
+  per config, per request, and per transport; a request never has no timeout.
+  Tuning a timeout is a configuration change in your project, never an edit
+  to egress code — which is the point of keeping the two separate.
 - **No retry policy beyond the tunnel.** A first transport failure is retried on
   the same warm tunnel; a second means the tunnel is gone, so it rotates and
   tries once more. What counts as an application failure is yours.
 - **No provider knowledge.** It does not know which API you call, what a payload
   means, or how your app signs it. Any provider-specific adapter belongs in your
   code, on top of `Manager`.
-- **No queue of requests.** Callers are admitted by `slots` and the login gate;
-  there is no work queue inside the process, and nothing is buffered on your
-  behalf.
+- **No queue of requests.** Every caller rides the one handle and the login
+  gate caps mints fail-fast; there is no work queue inside the process, no
+  admission wait, and nothing is buffered on your behalf.
 
 ## Runs anywhere PHP runs
 
@@ -218,7 +210,7 @@ server, a container, a VPS, or a cheap shared plan: wherever PHP 8.1+ with
   ```
 - **State lives in your app directory.** The socket, the gate lock and its state
   file all live under `state_dir`; nothing needs a system path.
-- Small footprint: the process holds one tunnel table and a handful of
+- Small footprint: the process holds one handle and a handful of
   descriptors, so it fits a cheap shared plan alongside the website.
 
 ## Testing
@@ -228,9 +220,9 @@ composer test          # or: php tests/run.php
 ```
 
 The suite uses an in-memory transport and a temporary state directory: no
-network, no VPN, no credentials. It covers the gate's spacing, tunnel reuse,
-slot eviction, rotation dwell, the retry ladder, and a real client/server
-roundtrip over a unix socket.
+network, no VPN, no credentials. It covers the gate's spacing, one-handle
+reuse, destroy-before-mint, the mint budget, rotation dwell, the retry
+ladder, and a real client/server roundtrip over a unix socket.
 
 ## When not to use this
 

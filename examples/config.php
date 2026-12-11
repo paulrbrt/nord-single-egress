@@ -36,36 +36,33 @@ return [
     // Where the gate state, the socket and the pid live.
     'state_dir' => getenv('EGRESS_STATE_DIR') ?: sys_get_temp_dir() . '/nord-single-egress',
 
-    // THE TWO LIMITS ARE DIFFERENT; CONFIGURE THE ONE YOUR ACCOUNT HAS.
+    // THE TWO ACCOUNT LIMITS, BOTH REAL ON NORDVPN.
     //
-    // Concurrent sessions: the number of tunnels that may be OPEN at once.
-    // This is the real limit on a NordVPN account - 12 simultaneous tunnels
-    // measured on 2026-12-03 (12 opened in under a second; 16 requests
-    // answered 4 refusals; 20 answered 8). 0 disables the gate.
+    // Concurrent sessions: the number of tunnels that may be OPEN at once
+    // (10 devices per account, shared with your own devices). The Manager
+    // holds one handle ever, so this binds across processes. 0 disables it.
     'max_concurrent_sessions' => 10,
     // How long a lease survives if the holder dies without releasing it.
     'session_lease_seconds' => 900,
 
-    // Login rate: only for a provider that actually rate-limits logins. A
-    // NordVPN account does NOT (a full minute of logins was not throttled), so
-    // set 0 there: a rate gate on such an account spends the budget on healthy
-    // churn and refuses logins the account would have allowed.
-    'login_limit' => 0,
-    'login_window_seconds' => 60,
-
-    // How many warm tunnels this process may hold at once. Keep it at or below
-    // max_concurrent_sessions, and leave 1-2 sessions spare for a rotation.
-    'slots' => 8,
+    // Login rate per credential: 3 logins per 10 minutes on NordVPN. Only
+    // minting the one handle spends a login, and the old handle is destroyed
+    // before a new one mints, so this is a fail-fast backstop, never a queue.
+    // Set 0 only when your provider provably does not rate-limit logins.
+    'login_limit' => 3,
+    'login_window_seconds' => 600,
 
     // Move the egress to a fresh process before the host kills this one.
-    'handoff_runtime_seconds' => 2700,
+    // 0 = never recycle on a timer (the one handle is handed over, destroyed,
+    // and re-minted by the successor inside the same login rate).
+    'handoff_runtime_seconds' => 0,
 
     // Never move the exit more often than this.
     'rotation_dwell_seconds' => 300,
 
-    // REQUIRED. The read budget is your decision, not the library's: there is
-    // no default, and a request that arrives without one is refused. Raising
-    // or lowering it is a one-line change here, never an edit to the library.
+    // The read budget baseline (60 s). Your decision, overridable here, per
+    // request, or per transport; raising or lowering it is a one-line change
+    // here, never an edit to the library.
     'request_timeout_seconds' => 60.0,
 
     // Which exit the first tunnel lands on.

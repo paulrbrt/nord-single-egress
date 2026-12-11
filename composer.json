@@ -1,6 +1,6 @@
 {
     "name": "paulrbrt/nord-single-egress",
-    "description": "One egress process for a single-device VPN account: a concurrent-session lease gate and an optional login-rate gate, warm tunnel reuse, handoff and rotation over a local socket. Keeps a NordVPN-style account inside the limit it actually has while many workers keep using it.",
+    "description": "One egress process for a single-device VPN account: one handle ever, destroyed before its replacement mints, behind a concurrent-session lease gate and a login-rate gate (3 logins per 10 minutes by default). Keeps a NordVPN-style account inside both limits it actually has while many workers keep using it.",
     "type": "library",
     "license": "MIT",
     "keywords": [
