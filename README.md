@@ -143,7 +143,10 @@ set stays small enough that every member is known to serve.
    landing exit. `rotation_dwell_seconds` paces rotations so a shedding
    fleet cannot spin mints; it never delays a request. Which exit a mint
    lands on is consumer policy (`candidatePaths()`, `excludedServerIds()`,
-   `pickExit()`).
+   `pickExit()`). The default walk is built in: candidates come from the
+   configured paths or, when none are configured, from the provider
+   catalogue; a persisted cursor rotates forwards past noted exits until
+   one serves, and shed notes expire on their own.
 5. **A handoff is declared, not discovered.** `handoff()` destroys the one
    handle and returns the warm-up cost: one login, paced at the account
    rate, never a parallel burst. A recycle is a planned, priced event.

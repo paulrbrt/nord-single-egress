@@ -1253,7 +1253,10 @@ applied:
   close it completely — `curl_close()`, drop every reference — BEFORE creating
   the replacement on the next exit. Two handles never exist at once, so the
   login budget is spent on real events only (3 per 10 minutes), and the
-  latest connection is the only one there is.
+  latest connection is the only one there is. Keep walking forwards:
+  note the shed exit, skip it, and mint the next candidate until one
+  serves — the reference library does exactly this from a persisted
+  cursor over the catalogue, with shed notes that expire on their own.
 - **Every request goes straight in.** No queue, no admission wait: a request
   takes the handle, or mints it when none exists. Requests serialize on the
   one handle; request-rate pacing toward the origin lives in the caller

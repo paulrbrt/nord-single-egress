@@ -21,6 +21,12 @@ namespace NordSingleEgress;
  * - **Destroy before mint.** Rotation, a dead tunnel, lease loss and
  *   handoff all close the handle completely before anything opens its
  *   replacement. There is never a moment with two live handles.
+ * - **The walk rotates forwards until one serves.** Candidates come from
+ *   the configured paths or, when none are configured, from the provider
+ *   catalogue. A persisted cursor walks them in order; every shed, death
+ *   or auth refusal is destroyed completely, noted in a small cache, and
+ *   passed over until its note expires on its own. The cursor and the
+ *   notes survive restarts.
  * - **Logins paced, never queued.** A mint takes the login gate first
  *   (default 3 per 600 s per credential), fail-fast: a refused mint
  *   surfaces immediately and no request ever waits.
@@ -37,8 +43,8 @@ namespace NordSingleEgress;
  * Server selection is the CONSUMER's policy, never the library's: which
  * exits are candidates, which are excluded, and which one a new tunnel
  * uses are the protected hooks candidatePaths(), excludedServerIds()
- * and pickExit(). The defaults are least-used, then least-pressured,
- * walking from the pin; a consumer
+ * and pickExit(). The default walk advances a persisted cursor through
+ * the candidates, passing over noted exits; a consumer
  * that has learned some servers always shed overrides
  * excludedServerIds() from its own ledger and this class never chooses
  * a server on its own initiative beyond those defaults.
@@ -60,9 +66,22 @@ class Manager
     /** @var array<string, array{pressure: int}> keyed by exit id */
     private array $exitPressure = [];
 
+    /** Seconds a shed note keeps an exit out of the walk. */
+    public const WALK_NOTE_TTL_S = 600;
+
+    /** Hard cap on noted exits in the walk cache; oldest notes expire first. */
+    public const WALK_CACHE_MAX = 128;
+
     private int $rotations = 0;
 
-    private int $rotationCursor = 0;
+    /** Persisted walk position: index of the next candidate to try. */
+    private int $walkCursor = 0;
+
+    /** @var array<string, float> exit id => shed-note timestamp */
+    private array $walkNoted = [];
+
+    /** @var \Closure(): list<ExitPath> */
+    private \Closure $catalogueProvider;
 
     private ?float $lastRotationAt = null;
 
@@ -83,6 +102,7 @@ class Manager
         ?callable $factory = null,
         ?\Closure $now = null,
         ?SessionGate $sessionGate = null,
+        ?callable $catalogueProvider = null,
     ) {
         // THE CONCURRENT CAP IS THE ACCOUNT'S DEVICE LIMIT. When it is
         // configured, the one tunnel takes a lease before it opens and
@@ -115,6 +135,10 @@ class Manager
             ? \Closure::fromCallable($factory)
             : static fn (): Transport => new CurlTransport();
         $this->now = $now ?? static fn (): float => microtime(true);
+        $this->catalogueProvider = $catalogueProvider !== null
+            ? \Closure::fromCallable($catalogueProvider)
+            : fn (): array => $this->defaultCataloguePaths();
+        $this->loadWalkState();
     }
 
     /**
@@ -145,7 +169,15 @@ class Manager
         $method = strtoupper($method);
         $attempts = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true) ? 3 : 1;
         for ($attempt = 1; $attempt <= $attempts; $attempt++) {
-            $transport = $this->ensureTransport();
+            try {
+                $transport = $this->ensureTransport();
+            } catch (TransportException $e) {
+                // The mint itself failed (auth refusal, dead exit): the
+                // partial handle was destroyed and the exit noted inside
+                // ensureTransport. The walk continues on the next attempt.
+                $last = $e;
+                continue;
+            }
             $this->servedOrigins[$origin] = true;
             $this->lastOrigin = $origin;
             try {
@@ -165,6 +197,7 @@ class Manager
                 if ($this->live !== null) {
                     $this->live['strikes']++;
                     if ($this->live['strikes'] >= 2) {
+                        $this->noteExitShed($this->live['path']->id);
                         $this->destroyLive();
                         $this->rotate('transport strikes');
                     }
@@ -239,6 +272,9 @@ class Manager
                 } catch (\Throwable) {
                 }
             }
+            // Destroyed completely; note the exit so the walk passes over
+            // it and continues forwards on the next mint.
+            $this->noteExitShed($exit->id);
             if ($lease !== null) {
                 $this->sessionGate?->release($lease, $this->config->loginGateKey);
             }
@@ -253,8 +289,10 @@ class Manager
             'lease' => $lease,
         ];
         $this->servedOrigins = [];
-        // A successful open is the evidence that clears this exit's pressure.
+        // A successful open is the evidence that clears this exit's pressure
+        // and its shed note: the walk may return to it.
         unset($this->exitPressure[$exit->id]);
+        $this->clearExitNote($exit->id);
 
         return $transport;
     }
@@ -296,20 +334,24 @@ class Manager
     }
 
     /**
-     * The exits a new tunnel may use, in preference order: the configured
-     * paths minus excludedServerIds(). Consumer-overridable inclusion
-     * policy; the default configured set is the historical behaviour.
+     * The exits a new tunnel may use, in walk order: the configured paths
+     * when any are configured, otherwise the provider catalogue (least
+     * loaded first) — minus excludedServerIds(). Consumer-overridable
+     * inclusion policy.
      *
      * @return list<ExitPath>
      */
     protected function candidatePaths(): array
     {
+        $base = $this->config->paths !== []
+            ? $this->config->paths
+            : ($this->catalogueProvider)();
         $excluded = $this->excludedServerIds();
         if ($excluded === []) {
-            return $this->config->paths;
+            return array_values($base);
         }
         return array_values(array_filter(
-            $this->config->paths,
+            $base,
             static fn (ExitPath $p): bool => !in_array($p->id, $excluded, true),
         ));
     }
@@ -327,14 +369,15 @@ class Manager
     }
 
     /**
-     * Which candidate a new tunnel uses. Default: least-used exit, then
-     * least-pressured, walking from the pin plus the rotation cursor —
-     * spreading means the least-used exit, and a pressured exit is
-     * passed over while any exit stands unpressured. When every exit is
-     * pressured the least-pressured wins: refusing to open a tunnel
-     * would be worse than a bad exit. No timers anywhere. A consumer
-     * overrides this to impose its own order (freshest-validated,
-     * round-robin, provider-reported health, ...).
+     * Which candidate a new tunnel uses. Default: the walk. From the
+     * persisted cursor, take the first candidate whose shed note has not
+     * yet expired, and advance the cursor past it; the cursor is saved
+     * before the mint, so a restart resumes the walk where it stopped.
+     * When every candidate is noted, the longest-noted exit is retried —
+     * rotation keeps walking forwards and the login gate paces the mints.
+     * A successful open clears that exit's note. A consumer overrides
+     * this to impose its own order (freshest-validated, provider-reported
+     * health, ...); the walk state still records notes and cursor.
      *
      * @param list<ExitPath> $candidates
      * @param array<string, int> $usageById live handles per exit id (0 at mint time: the previous handle is destroyed before a mint chooses its exit)
@@ -346,23 +389,28 @@ class Manager
         if ($count === 0) {
             return null;
         }
-        // The pin decides where the first tunnel lands; the rotation cursor
-        // decides where the next one lands after rotate(), so a rotation
-        // always changes the exit.
-        $start = array_search($this->config->preferredPath(), $candidates, true);
-        $start = $start === false ? 0 : (int)$start;
-        $best = ($start + $this->rotationCursor) % $count;
-        $bestScore = PHP_INT_MAX;
+        $this->pruneWalkNotes(($this->now)());
+        $start = (($this->walkCursor % $count) + $count) % $count;
         for ($step = 0; $step < $count; $step++) {
-            $index = ($start + $this->rotationCursor + $step) % $count;
-            $score = ($usageById[$candidates[$index]->id] ?? 0) * 1000
-                + ($pressureById[$candidates[$index]->id] ?? 0);
-            if ($score < $bestScore) {
-                $bestScore = $score;
-                $best = $index;
+            $index = ($start + $step) % $count;
+            if (!isset($this->walkNoted[$candidates[$index]->id])) {
+                $this->walkCursor = $index + 1;
+                $this->saveWalkState();
+                return $candidates[$index];
             }
         }
-        return $candidates[$best];
+        $oldestIndex = 0;
+        $oldestTs = PHP_INT_MAX;
+        foreach ($candidates as $index => $candidate) {
+            $ts = $this->walkNoted[$candidate->id] ?? 0.0;
+            if ($ts < $oldestTs) {
+                $oldestTs = $ts;
+                $oldestIndex = $index;
+            }
+        }
+        $this->walkCursor = $oldestIndex + 1;
+        $this->saveWalkState();
+        return $candidates[$oldestIndex];
     }
 
     /** Which exit a new tunnel should use. */
@@ -370,9 +418,14 @@ class Manager
     {
         $candidates = $this->candidatePaths();
         if ($candidates === []) {
-            // Every configured exit excluded by the consumer: the pin
-            // path is the only honest fallback (one login, no spread).
-            return $this->config->preferredPath();
+            if ($this->config->paths !== []) {
+                // Every configured exit excluded by the consumer: the pin
+                // path is the only honest fallback (one login, no spread).
+                return $this->config->preferredPath();
+            }
+            throw new EgressException(
+                'no exit candidates available (catalogue empty and no configured paths)'
+            );
         }
         if (count($candidates) === 1) {
             return $candidates[0];
@@ -412,7 +465,6 @@ class Manager
             return false;
         }
         $this->destroyLive();
-        $this->rotationCursor++;
         $this->rotations++;
         $this->lastRotationAt = $now;
         return true;
@@ -445,6 +497,7 @@ class Manager
         $row = $this->exitPressure[$exitId] ?? ['pressure' => 0];
         $row['pressure']++;
         $this->exitPressure[$exitId] = $row;
+        $this->noteExitShed($exitId);
         $label = trim($kind) === '' ? 'empty' : $kind;
         return $this->rotate('pressure: ' . $label);
     }
@@ -490,6 +543,8 @@ class Manager
             'warm' => $warm,
             'warm_count' => count($warm),
             'rotations' => $this->rotations,
+            'walk_cursor' => $this->walkCursor,
+            'walk_noted' => count($this->walkNoted),
             'last_rotation_at' => $this->lastRotationAt,
             'gate_wait_s' => $this->config->loginLimit > 0
                 ? round($this->gate->remaining($this->config->loginGateKey), 3)
@@ -522,6 +577,160 @@ class Manager
             return 1;
         }
         return 0;
+    }
+
+    /**
+     * Catalogue candidates for the walk, least loaded first.
+     *
+     * @return list<ExitPath>
+     */
+    private function defaultCataloguePaths(): array
+    {
+        $user = (string)($this->config->catalogueUsername ?? '');
+        $pass = (string)($this->config->cataloguePassword ?? '');
+        if ($user === '' || $pass === '') {
+            return [];
+        }
+        $catalog = new ServerCatalog(
+            ServerCatalog::DEFAULT_URL,
+            $this->config->stateDir . '/egress-catalog.json',
+        );
+        $rows = $catalog->servers()['rows'] ?? [];
+        $picked = [];
+        foreach ($rows as $host => $info) {
+            if (!is_array($info) || (($info['status'] ?? '') !== 'online')) {
+                continue;
+            }
+            if (!preg_match('/^([a-z]{2}[0-9]+)\.nordvpn\.com$/', (string)$host, $m)) {
+                continue;
+            }
+            $picked[] = [(int)($info['load'] ?? 0), $m[1]];
+        }
+        usort($picked, static fn (array $a, array $b): int => $a[0] <=> $b[0] ?: strcmp($a[1], $b[1]));
+        return array_map(static fn (array $p): ExitPath => new ExitPath(
+            $p[1],
+            'catalogue',
+            $p[1] . '.proxy.nordvpn.com',
+            89,
+            $user,
+            $pass,
+            'https',
+        ), $picked);
+    }
+
+    private function walkStatePath(): string
+    {
+        return $this->config->stateDir . '/walk-state.json';
+    }
+
+    /**
+     * Resume the walk: cursor and shed notes survive restarts. The state
+     * is a cache, not a contract — a torn or corrupt file restarts the
+     * walk from the beginning instead of failing the process.
+     */
+    private function loadWalkState(): void
+    {
+        $path = $this->walkStatePath();
+        if (!is_file($path)) {
+            return;
+        }
+        $raw = @file_get_contents($path);
+        if ($raw === false || trim($raw) === '') {
+            return;
+        }
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return;
+        }
+        $this->walkCursor = max(0, (int)($data['cursor'] ?? 0));
+        $noted = is_array($data['noted'] ?? null) ? $data['noted'] : [];
+        $this->walkNoted = [];
+        foreach ($noted as $id => $ts) {
+            if (is_numeric($ts)) {
+                $this->walkNoted[(string)$id] = (float)$ts;
+            }
+        }
+    }
+
+    /** Persist cursor + notes under the state lock pattern the gates use. */
+    private function saveWalkState(): void
+    {
+        try {
+            $dir = $this->config->stateDir;
+            if (!is_dir($dir) && !@mkdir($dir, 0770, true) && !is_dir($dir)) {
+                return;
+            }
+            $fp = @fopen($this->walkStatePath(), 'c+');
+            if ($fp === false) {
+                return;
+            }
+            try {
+                @flock($fp, LOCK_EX);
+                $payload = (string)json_encode([
+                    'cursor' => $this->walkCursor,
+                    'noted' => $this->walkNoted,
+                ]);
+                @rewind($fp);
+                @ftruncate($fp, 0);
+                @fwrite($fp, $payload);
+                @fflush($fp);
+                @flock($fp, LOCK_UN);
+            } finally {
+                @fclose($fp);
+            }
+        } catch (\Throwable $e) {
+            @error_log('nord-egress: walk state save failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Expire shed notes older than the TTL and cap the cache size,
+     * evicting the oldest notes first. This is the periodic automatic
+     * clear: noted exits return to the walk on their own.
+     */
+    private function pruneWalkNotes(float $now): void
+    {
+        $cutoff = $now - self::WALK_NOTE_TTL_S;
+        foreach ($this->walkNoted as $id => $ts) {
+            if ($ts <= $cutoff) {
+                unset($this->walkNoted[$id]);
+            }
+        }
+        while (count($this->walkNoted) > self::WALK_CACHE_MAX) {
+            $oldestId = null;
+            $oldestTs = PHP_INT_MAX;
+            foreach ($this->walkNoted as $id => $ts) {
+                if ($ts < $oldestTs) {
+                    $oldestTs = $ts;
+                    $oldestId = $id;
+                }
+            }
+            if ($oldestId === null) {
+                break;
+            }
+            unset($this->walkNoted[$oldestId]);
+        }
+    }
+
+    /** Note an exit as shed: the walk passes over it until the note expires. */
+    private function noteExitShed(string $exitId): void
+    {
+        if ($exitId === '') {
+            return;
+        }
+        $now = ($this->now)();
+        $this->walkNoted[$exitId] = $now;
+        $this->pruneWalkNotes($now);
+        $this->saveWalkState();
+    }
+
+    /** A successful open clears the exit's note: the walk may return to it. */
+    private function clearExitNote(string $exitId): void
+    {
+        if (isset($this->walkNoted[$exitId])) {
+            unset($this->walkNoted[$exitId]);
+            $this->saveWalkState();
+        }
     }
 
     /** Origins the live handle has served since its mint. @return list<string> */

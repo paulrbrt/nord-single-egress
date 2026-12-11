@@ -123,6 +123,9 @@ try {
 } catch (\InvalidArgumentException) {
     check('empty paths rejected', true);
 }
+$catCfg = new Config([], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 0, 300, null, 'credential', 10, 900, 'user', 'pass');
+check('empty paths with catalogue credentials build',
+    $catCfg->paths === [] && $catCfg->catalogueUsername === 'user');
 $baseline = Config::fromArray([
     'state_dir' => $stateDir,
     'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
@@ -534,6 +537,66 @@ try {
 check('the successor spends inside the same window and stops at the limit',
     $succBlocked && count($succTransports) === 2,
     'successor mints=' . count($succTransports));
+
+echo "manager: the walk rotates forwards, notes shed exits, resumes\n";
+FakeTransport::reset();
+$stateDir = tmp_dir();
+$walkClock = 10_000.0;
+$walkTransports = [];
+$failNextOpen = false;
+$catalogue = [path('w1'), path('w2'), path('w3'), path('w4')];
+$walkConfig = new Config([], $stateDir, $stateDir . '/egress.sock', 10.0, 0, 60, 0, 0, null, 'credential', 0, 900, 'user', 'pass');
+$walkNow = static function () use (&$walkClock): float {
+    return $walkClock;
+};
+$walkFactory = static function () use (&$walkTransports, &$failNextOpen): FakeTransport {
+    $t = new FakeTransport();
+    if ($failNextOpen) {
+        $t->openFailures = 1;
+        $failNextOpen = false;
+    }
+    $walkTransports[] = $t;
+    return $t;
+};
+$catalogueProvider = static fn (): array => $catalogue;
+$walkManager = new Manager(
+    $walkConfig,
+    new LoginGate($stateDir, 10, 60),
+    $walkFactory,
+    $walkNow,
+    null,
+    $catalogueProvider,
+);
+$walkManager->request('origin-a', 'GET', 'https://example.test/walk1');
+check('the walk starts at the first candidate', end($walkTransports)->exit?->id === 'w1');
+$walkManager->reportPressure('origin-a', 'empty');
+$walkManager->request('origin-a', 'GET', 'https://example.test/walk2');
+check('the walk advances past the noted exit', end($walkTransports)->exit?->id === 'w2');
+$walkManager->rotate('test');
+$failNextOpen = true;
+$walkManager->request('origin-a', 'GET', 'https://example.test/walk3');
+check('a refused mint is destroyed, noted, and the walk continues',
+    end($walkTransports)->exit?->id === 'w4'
+    && $walkTransports[2]->isOpen() === false
+    && FakeTransport::$maxLive === 1,
+    'last=' . (end($walkTransports)->exit?->id ?? ''));
+$walkManager2 = new Manager(
+    $walkConfig,
+    new LoginGate($stateDir, 10, 60),
+    $walkFactory,
+    $walkNow,
+    null,
+    $catalogueProvider,
+);
+$walkManager2->request('origin-a', 'GET', 'https://example.test/walk4');
+check('the resumed walk passes over noted exits', end($walkTransports)->exit?->id === 'w2',
+    'last=' . (end($walkTransports)->exit?->id ?? ''));
+$walkClock = 10_000.0 + Manager::WALK_NOTE_TTL_S + 1;
+$walkManager2->rotate('test');
+$walkManager2->request('origin-a', 'GET', 'https://example.test/walk5');
+check('expired notes clear automatically and the exit serves again',
+    end($walkTransports)->exit?->id === 'w3',
+    'last=' . (end($walkTransports)->exit?->id ?? ''));
 
 echo "manager: rotation moves the exit\n";
 $stateDir = tmp_dir();

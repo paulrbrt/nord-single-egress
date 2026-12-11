@@ -5,6 +5,11 @@ declare(strict_types=1);
 /**
  * Example configuration.
  *
+ * Catalogue mode: one handle ever. The Manager walks catalogue
+ * candidates from a persisted cursor, shed exits are noted in a small
+ * expiring cache, and the old handle is destroyed before a new one mints
+ * (destroy-before-mint).
+ *
  * Copy to config.php (gitignored) and fill the credentials from wherever you
  * keep them — environment variables, a file only your user can read, a secret
  * manager. Never commit real credentials.
@@ -13,27 +18,12 @@ declare(strict_types=1);
  *   chmod 0600 config.php
  */
 
-$paths = [];
-
-// One entry per exit you are allowed to use. NordVPN gives you a host and a
-// service credential; the group is only a label for logs.
-foreach ([
-    ['id' => 'us-miami', 'group' => 'nord', 'host' => 'us-miami.example.vpn', 'port' => 89],
-    ['id' => 'uk-london', 'group' => 'nord', 'host' => 'uk-london.example.vpn', 'port' => 89],
-] as $row) {
-    $paths[] = [
-        'id' => $row['id'],
-        'group' => $row['group'],
-        'host' => $row['host'],
-        'port' => $row['port'],
-        'username' => getenv('EGRESS_USERNAME') ?: 'service-account',
-        'password' => getenv('EGRESS_PASSWORD') ?: 'replace-me',
-        'scheme' => 'http',
-    ];
-}
-
 return [
-    // Where the gate state, the socket and the pid live.
+    // Credential carried by every catalogue-built exit.
+    'catalogue_username' => getenv('EGRESS_USERNAME') ?: 'replace-me',
+    'catalogue_password' => getenv('EGRESS_PASSWORD') ?: 'replace-me',
+
+    // Where the gate state and the socket live.
     'state_dir' => getenv('EGRESS_STATE_DIR') ?: sys_get_temp_dir() . '/nord-single-egress',
 
     // THE TWO ACCOUNT LIMITS, BOTH REAL ON NORDVPN.
@@ -64,9 +54,4 @@ return [
     // request, or per transport; raising or lowering it is a one-line change
     // here, never an edit to the library.
     'request_timeout_seconds' => 60.0,
-
-    // Which exit the first tunnel lands on.
-    'pin' => 'us-miami',
-
-    'paths' => $paths,
 ];

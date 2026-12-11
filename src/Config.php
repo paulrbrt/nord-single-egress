@@ -36,7 +36,13 @@ final class Config
      */
     public const DEFAULT_REQUEST_TIMEOUT_S = 60.0;
 
-    /** @param list<ExitPath> $paths */
+    /**
+     * @param list<ExitPath> $paths configured exits; empty selects catalogue
+     *        candidates (the Manager walks the provider list itself)
+     * @param string|null $catalogueUsername credential for catalogue-built
+     *        exits; required when $paths is empty
+     * @param string|null $cataloguePassword same, the password half
+     */
     public function __construct(
         public readonly array $paths,
         public readonly string $stateDir,
@@ -50,9 +56,13 @@ final class Config
         public readonly string $loginGateKey = 'credential',
         public readonly int $maxConcurrentSessions = 10,
         public readonly int $sessionLeaseSeconds = 900,
+        public readonly ?string $catalogueUsername = null,
+        public readonly ?string $cataloguePassword = null,
     ) {
-        if ($paths === []) {
-            throw new \InvalidArgumentException('at least one exit path is required');
+        if ($paths === [] && (($catalogueUsername ?? '') === '' || ($cataloguePassword ?? '') === '')) {
+            throw new \InvalidArgumentException(
+                'at least one exit path is required (or catalogue credentials for catalogue candidates)'
+            );
         }
         if (trim($loginGateKey) === '') {
             throw new \InvalidArgumentException('loginGateKey must not be empty');
@@ -125,6 +135,8 @@ final class Config
             (string)($raw['login_gate_key'] ?? 'credential'),
             (int)($raw['max_concurrent_sessions'] ?? 10),
             (int)($raw['session_lease_seconds'] ?? 900),
+            isset($raw['catalogue_username']) ? (string)$raw['catalogue_username'] : null,
+            isset($raw['catalogue_password']) ? (string)$raw['catalogue_password'] : null,
         );
     }
 
@@ -143,7 +155,7 @@ final class Config
         return self::fromArray($raw);
     }
 
-    /** The exit a fresh tunnel should use: the pin when named, else the first. */
+    /** The exit a fresh tunnel should use: the pin when named, else the first configured path. */
     public function preferredPath(): ExitPath
     {
         if ($this->pin !== null) {
@@ -152,6 +164,9 @@ final class Config
                     return $path;
                 }
             }
+        }
+        if ($this->paths === []) {
+            throw new EgressException('no configured paths (catalogue candidates apply)');
         }
         return $this->paths[0];
     }
