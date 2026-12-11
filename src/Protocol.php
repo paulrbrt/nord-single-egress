@@ -7,7 +7,7 @@ namespace NordSingleEgress;
 /**
  * Wire format for the local socket: one JSON object per line.
  *
- * Request  {"id":"<hex>","op":"request|stats|handoff|rotate","args":{...}}
+ * Request  {"id":"<hex>","op":"request|stats|rotate|pressure","args":{...}}
  * Reply    {"id":"<hex>","ok":true,"result":{...}}
  *          {"id":"<hex>","ok":false,"error":"...","kind":"gate|transport|..."}
  */

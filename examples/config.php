@@ -42,11 +42,6 @@ return [
     'login_limit' => 3,
     'login_window_seconds' => 600,
 
-    // Move the egress to a fresh process before the host kills this one.
-    // 0 = never recycle on a timer (the one handle is handed over, destroyed,
-    // and re-minted by the successor inside the same login rate).
-    'handoff_runtime_seconds' => 0,
-
     // Never move the exit more often than this.
     'rotation_dwell_seconds' => 300,
 

@@ -9,8 +9,8 @@ namespace NordSingleEgress;
  *
  * A transport opens ONE tunnel — one proxy connection with its credential —
  * and routes every request through it. Swapping it for a fake is how the test
- * suite runs offline: it proves the manager's admission, reuse, rotation and
- * handoff logic without a VPN.
+ * suite runs offline: it proves the manager's admission, reuse and rotation
+ * logic without a VPN.
  */
 interface Transport
 {

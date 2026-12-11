@@ -92,7 +92,6 @@ function config(array $paths, string $stateDir, array $overrides = []): Config
         (float)($overrides['timeout'] ?? 10.0),
         (int)($overrides['login_limit'] ?? 1),
         (int)($overrides['login_window'] ?? 60),
-        (int)($overrides['handoff_runtime'] ?? 0),
         (int)($overrides['dwell'] ?? 300),
         $overrides['pin'] ?? null,
         (string)($overrides['login_gate_key'] ?? 'credential'),
@@ -123,7 +122,7 @@ try {
 } catch (\InvalidArgumentException) {
     check('empty paths rejected', true);
 }
-$catCfg = new Config([], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 0, 300, null, 'credential', 10, 900, 'user', 'pass');
+$catCfg = new Config([], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 300, null, 'credential', 10, 900, 'user', 'pass');
 check('empty paths with catalogue credentials build',
     $catCfg->paths === [] && $catCfg->catalogueUsername === 'user');
 $baseline = Config::fromArray([
@@ -138,7 +137,6 @@ check('the login rate default is the account contract (3 per 600 s)',
     $baseline->loginLimit === 3 && $baseline->loginWindowSeconds === 600);
 check('the session cap default is the account device cap (10)',
     $baseline->maxConcurrentSessions === 10);
-check('no timer recycle by default', $baseline->handoffRuntimeSeconds === 0);
 check('the dwell and lease defaults',
     $baseline->rotationDwellSeconds === 300 && $baseline->sessionLeaseSeconds === 900);
 $defaultManager = new Manager(
@@ -367,7 +365,7 @@ if (function_exists('pcntl_fork')) {
     check('three racing processes admit exactly the cap (2)', $winners === 2, (string)$winners);
 }
 
-echo "manager: reuse, one handle, rotation, handoff\n";
+echo "manager: reuse, one handle, rotation\n";
 $stateDir = tmp_dir();
 $transports = [];
 $factory = static function () use (&$transports): FakeTransport {
@@ -422,11 +420,7 @@ check('rotation destroys the handle', $manager->warmOrigins() === []
 
 $manager->request('origin-a', 'GET', 'https://example.test/5');
 $manager->request('origin-b', 'GET', 'https://example.test/6');
-$handoff = $manager->handoff();
-check('handoff reports the one warm handle', $handoff->warmCount() === 1);
-check('handoff budgets one paced batch', $handoff->warmupSeconds() === 60);
-check('handoff destroys the handle', $manager->warmOrigins() === []
-    && $transports[1]->isOpen() === false);
+check('the warm handle serves both origins after rotation', $manager->warmOrigins() !== []);
 
 echo "manager: one handle ever, destroy before mint\n";
 FakeTransport::reset();
@@ -458,8 +452,8 @@ check('the destroy precedes the mint and never two are open',
     && (FakeTransport::$events[2][0] ?? '') === 'open'
     && FakeTransport::$maxLive === 1,
     json_encode(FakeTransport::$events));
-$ohManager->handoff();
-check('handoff destroys the last handle', $ohTransports[1]->isOpen() === false);
+$ohManager->rotate('teardown');
+check('teardown destroys the last handle', $ohTransports[1]->isOpen() === false);
 
 // The account login rate caps mints inside one window across rotation:
 // with 3 per 600 s, the fourth mint is refused fail-fast, never queued.
@@ -492,7 +486,7 @@ check('mints inside one window stop at the limit, fail-fast, never slept',
     'mints=' . count($mbTransports) . ' sleeps=' . $mbSleeps);
 
 // A successor on the same state shares the window: it mints one handle
-// after the handoff, spends inside the same login window, and stops there.
+// after the rotation, spends inside the same login window, and stops there.
 $stateDir = tmp_dir();
 $succGate = new LoginGate($stateDir, 3, 600, 0);
 $succConfig = static fn (): Config => config(
@@ -510,10 +504,9 @@ $first = new Manager(
     },
 );
 $first->request('origin-a', 'GET', 'https://example.test/h1');
-$succHandoff = $first->handoff();
-check('handoff declares one warm handle at the paced cost',
-    $succHandoff->warmCount() === 1 && $succHandoff->warmupSeconds() === 600
-    && $firstFactoryTransports[0]->isOpen() === false);
+$first->rotate('test');
+check('the first handle is destroyed before the successor mints',
+    $first->warmOrigins() === [] && $firstFactoryTransports[0]->isOpen() === false);
 $succTransports = [];
 $second = new Manager(
     $succConfig(),
@@ -545,7 +538,7 @@ $walkClock = 10_000.0;
 $walkTransports = [];
 $failNextOpen = false;
 $catalogue = [path('w1'), path('w2'), path('w3'), path('w4')];
-$walkConfig = new Config([], $stateDir, $stateDir . '/egress.sock', 10.0, 0, 60, 0, 0, null, 'credential', 0, 900, 'user', 'pass');
+$walkConfig = new Config([], $stateDir, $stateDir . '/egress.sock', 10.0, 0, 60, 0, null, 'credential', 0, 900, 'user', 'pass');
 $walkNow = static function () use (&$walkClock): float {
     return $walkClock;
 };
@@ -613,7 +606,7 @@ file_put_contents($stateDir . '/egress-catalog.json', (string)json_encode([
 ]));
 $dedTransports = [];
 $dedManager = new Manager(
-    new Config([], $stateDir, $stateDir . '/egress.sock', 10.0, 0, 60, 0, 0, null, 'credential', 0, 900, 'user', 'pass'),
+    new Config([], $stateDir, $stateDir . '/egress.sock', 10.0, 0, 60, 0, null, 'credential', 0, 900, 'user', 'pass'),
     new LoginGate($stateDir, 10, 60),
     static function () use (&$dedTransports): FakeTransport {
         $t = new FakeTransport();
@@ -665,7 +658,7 @@ $selManager = new class(
 $selManager->request('origin-a', 'GET', 'https://example.test/sel1');
 check('consumer exclusion beats the pin (first tunnel avoids a1)',
     end($selExits)->exit?->id === 'a2', (string)(end($selExits)->exit?->id ?? ''));
-$selManager->handoff();
+unset($selManager);
 
 $stateDir = tmp_dir();
 $pickExits = [];
@@ -687,7 +680,7 @@ $pickManager = new class(
 $pickManager->request('origin-a', 'GET', 'https://example.test/sel2');
 check('consumer pickExit override chooses the exit',
     end($pickExits)->exit?->id === 'a3', (string)(end($pickExits)->exit?->id ?? ''));
-$pickManager->handoff();
+unset($pickManager);
 
 echo "manager: one credential, one login window\n";
 $stateDir = tmp_dir();
@@ -1114,12 +1107,11 @@ if (!function_exists('pcntl_fork')) {
                 check('a half-written line is dropped after the read timeout', false, 'could not open a raw socket');
             }
 
-            // A handoff closes every tunnel, so the server must also STOP: it
-            // writes the reply, then exits its loop and releases the socket so
-            // a successor can bind. Keeping the socket would serve the lane
-            // cold and block the successor with AlreadyServed.
-            $handoff = $client->handoff();
-            check('handoff travels over the socket', $handoff['warm_origins'] === 1);
+            // A stopped server releases the socket so a successor can bind:
+            // kill-and-respawn is the restart model, no handover op.
+            if (function_exists('posix_kill')) {
+                @posix_kill($pid, SIGTERM);
+            }
             $released = false;
             for ($i = 0; $i < 100; $i++) {
                 if (!Server::isServed($socketPath, 0.2)) {
@@ -1128,7 +1120,7 @@ if (!function_exists('pcntl_fork')) {
                 }
                 usleep(20_000);
             }
-            check('a handoff releases the socket for a successor', $released);
+            check('a stopped server releases the socket for a successor', $released);
         }
 
         @unlink($socketPath);
@@ -1454,13 +1446,13 @@ try {
     check('config: a blank login gate key is refused', true);
 }
 try {
-    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 0, 300, null, 'credential', 2, 2);
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 300, null, 'credential', 2, 2);
     check('config: a lease shorter than the heartbeat floor is refused', false);
 } catch (\InvalidArgumentException) {
     check('config: a lease shorter than the heartbeat floor is refused', true);
 }
 try {
-    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 0, 300, null, 'credential', 10, 5);
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/egress.sock', 10.0, 3, 600, 300, null, 'credential', 10, 5);
     check('config: a lease not exceeding the request timeout is refused', false);
 } catch (\InvalidArgumentException) {
     check('config: a lease not exceeding the request timeout is refused', true);

@@ -19,7 +19,7 @@ namespace NordSingleEgress;
  *
  * - **Reuse first.** A live handle serves every origin; no new login.
  * - **Destroy before mint.** Rotation, a dead tunnel, lease loss and
- *   handoff all close the handle completely before anything opens its
+ *   destruct all close the handle completely before anything opens its
  *   replacement. There is never a moment with two live handles.
  * - **The walk rotates forwards until one serves.** Candidates come from
  *   the configured paths or, when none are configured, from the provider
@@ -37,8 +37,9 @@ namespace NordSingleEgress;
  * - **A pressured exit is passed over.** After a pressure report the next
  *   mint prefers exits standing unpressured; a successful open clears
  *   the pressure. Nothing rests on a timer.
- * - **Handoff is explicit** with a paced warm-up budget: the successor
- *   re-logins once, inside the same login rate.
+ * - **Restart is kill-and-respawn.** Supervision owns restarts: a stopped
+ *   process's successor mints its one handle on first use, inside the
+ *   same login rate. No handover ceremony, no warm-up budget.
  *
  * Server selection is the CONSUMER's policy, never the library's: which
  * exits are candidates, which are excluded, and which one a new tunnel
@@ -135,9 +136,12 @@ class Manager
             ? \Closure::fromCallable($factory)
             : static fn (): Transport => new CurlTransport();
         $this->now = $now ?? static fn (): float => microtime(true);
+        $catStateDir = $this->config->stateDir;
+        $catUser = (string)($this->config->catalogueUsername ?? '');
+        $catPass = (string)($this->config->cataloguePassword ?? '');
         $this->catalogueProvider = $catalogueProvider !== null
             ? \Closure::fromCallable($catalogueProvider)
-            : fn (): array => $this->defaultCataloguePaths();
+            : static fn (): array => self::buildCataloguePaths($catStateDir, $catUser, $catPass);
         $this->loadWalkState();
     }
 
@@ -300,8 +304,8 @@ class Manager
     /**
      * Destroy the live handle completely: close it, release its lease, drop
      * every reference. This is the only teardown path — rotation, death,
-     * lease loss, handoff and destruct all go through here, and a new
-     * handle is minted only after this returns.
+     * lease loss and destruct all go through here, and a new handle is
+     * minted only after this returns.
      */
     private function destroyLive(): void
     {
@@ -502,25 +506,6 @@ class Manager
         return $this->rotate('pressure: ' . $label);
     }
 
-    /**
-     * Destroy the handle and report what the successor will have to warm.
-     *
-     * The record is the honest cost of a handoff: one handle, so one login,
-     * spent at the gate's rate, not instantly.
-     */
-    public function handoff(): Handoff
-    {
-        $warm = [];
-        if ($this->live !== null) {
-            $warm[] = [
-                'origin' => $this->lastOrigin ?? '',
-                'exit' => $this->live['path']->label(),
-            ];
-        }
-        $this->destroyLive();
-        return new Handoff($warm, $this->config->loginWindowSeconds, $this->config->loginLimit);
-    }
-
     /** @return array<string, mixed> */
     public function stats(): array
     {
@@ -580,20 +565,19 @@ class Manager
     }
 
     /**
-     * Catalogue candidates for the walk, least loaded first.
+     * Catalogue candidates for the walk, least loaded first. Static so
+     * the default provider closure never captures the Manager.
      *
      * @return list<ExitPath>
      */
-    private function defaultCataloguePaths(): array
+    private static function buildCataloguePaths(string $stateDir, string $user, string $pass): array
     {
-        $user = (string)($this->config->catalogueUsername ?? '');
-        $pass = (string)($this->config->cataloguePassword ?? '');
         if ($user === '' || $pass === '') {
             return [];
         }
         $catalog = new ServerCatalog(
             ServerCatalog::DEFAULT_URL,
-            $this->config->stateDir . '/egress-catalog.json',
+            $stateDir . '/egress-catalog.json',
         );
         $rows = $catalog->servers()['rows'] ?? [];
         $picked = [];

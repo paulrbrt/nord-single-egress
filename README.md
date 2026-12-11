@@ -64,10 +64,10 @@ starting cold.
 |---|---|
 | `SessionGate` | **The concurrent-session limit**: a lease on the one live handle per process, released when the handle is destroyed, reaped when a process dies. Bounds live handles across processes to the account cap. |
 | `LoginGate` | Cross-process **rate** gate: at most `login_limit` logins per `login_window_seconds`, enforced with `flock` + a state file. Fail-fast in the serving path — a spent window is a `GateBusy`, never a queue (`login_limit: 0` disables it). |
-| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit; handoff declares its paced cost. |
+| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit. |
 | `CurlTransport` | The real network transport: the one reusable curl handle, keep-alive, proxy credential, HTTP/2. |
 | `Server` / `Client` | A unix-socket JSON-line protocol. A worker can be restarted freely — it never held a tunnel. |
-| `bin/nord-egress` | `serve`, `request`, `stats`, `handoff`, `rotate`. |
+| `bin/nord-egress` | `serve`, `request`, `stats`, `rotate`. |
 
 ## Quick start
 
@@ -133,7 +133,7 @@ set stays small enough that every member is known to serve.
    live handle costs nothing at all.
 2. **Reuse beats re-open.** Every origin rides the one live handle. Fresh
    handles are for first use, rotations and deaths only.
-3. **One handle, never two.** Rotation, death, lease loss and handoff all
+3. **One handle, never two.** Rotation, death and lease loss all
    destroy the handle completely — close, lease release, state dropped —
    before anything opens its replacement; the latest connection is the
    only one that exists.
@@ -147,9 +147,6 @@ set stays small enough that every member is known to serve.
    configured paths or, when none are configured, from the provider
    catalogue; a persisted cursor rotates forwards past noted exits until
    one serves, and shed notes expire on their own.
-5. **A handoff is declared, not discovered.** `handoff()` destroys the one
-   handle and returns the warm-up cost: one login, paced at the account
-   rate, never a parallel burst. A recycle is a planned, priced event.
 
 ## Observability
 
@@ -164,12 +161,6 @@ production:
   "gate_wait_s": 0.0,
   "sessions": {"limit": 10, "live": 1, "free": 9, "leases": []}
 }
-```
-
-`handoff()` returns the successor's bill before you pay it:
-
-```json
-{"warm_origins": 1, "warmup_budget_s": 600, "warm": [...]}
 ```
 
 ## What this library deliberately does not decide

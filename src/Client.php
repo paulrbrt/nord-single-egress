@@ -65,12 +65,6 @@ final class Client
     }
 
     /** @return array<string, mixed> */
-    public function handoff(): array
-    {
-        return $this->call('handoff', []);
-    }
-
-    /** @return array<string, mixed> */
     public function rotate(string $reason = 'requested'): array
     {
         return $this->call('rotate', ['reason' => $reason]);
@@ -95,8 +89,8 @@ final class Client
      * @throws EgressException
      */
     /** Ops that cannot cause a side effect at the origin, so a lost reply is
-     *  safe to replay. Everything else (a request, a handoff, a rotation) is
-     *  executed by the server exactly once from this client's point of view. */
+     *  safe to replay. Everything else (a request, a rotation) is executed by
+     *  the server exactly once from this client's point of view. */
     private const REPLAYABLE_OPS = ['stats'];
 
     private function call(string $op, array $args): array

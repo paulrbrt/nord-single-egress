@@ -1396,7 +1396,7 @@ timeout must sit under that in turn.
    nears the cap, spawn a replacement, wait until its socket answers, then
    exit. The old handle is destroyed as the old process ends and the
    successor mints exactly one, inside the same login rate. Callers retry
-   the same request id, so the handoff is a retry, not an outage.
+   the same request id, so the restart is a retry, not an outage.
 4. **Never fork the worker to make it concurrent.** A forked child gets its
    own connection cache and its own authenticated sessions, and a child that
    inherits a cross-process gate reservation must re-acquire one with a zero

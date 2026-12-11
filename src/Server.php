@@ -78,16 +78,13 @@ final class Server
     }
 
     /**
-     * Bind the socket and start serving.
+     * Bind the socket and start serving until stopped. Supervision owns
+     * restarts: kill the process and a fresh one binds and mints on first use.
      *
-     * @param int $runtimeSeconds stop after this many seconds (0 = forever).
-     *        On shared hosting a cron entry runs the server with a short
-     *        runtime so the host's process cap can never kill it mid-request.
      * @throws AlreadyServed when another process owns the socket path
      */
-    public function serve(int $runtimeSeconds = 0): void
+    public function serve(): void
     {
-        $deadline = $runtimeSeconds > 0 ? microtime(true) + $runtimeSeconds : null;
         $this->bind();
         $this->running = true;
         if (!is_resource($this->socket)) {
@@ -109,9 +106,6 @@ final class Server
             $lastHeartbeat = 0.0;
             while ($this->running) {
                 $now = microtime(true);
-                if ($deadline !== null && $now >= $deadline) {
-                    break;
-                }
                 if ($heartbeatS > 0.0 && $now - $lastHeartbeat >= $heartbeatS) {
                     $lastHeartbeat = $now;
                     try {
@@ -402,10 +396,6 @@ final class Server
         return match ($op) {
             'request' => $this->doRequest($args),
             'stats' => $this->manager->stats(),
-            // A handoff destroys the one handle: keeping the socket would leave
-            // the socket served by a cold process and block the successor with
-            // AlreadyServed. The reply is written first, then the loop stops.
-            'handoff' => $this->handoffAndStop(),
             'rotate' => [
                 'rotated' => $this->manager->rotate((string)($args['reason'] ?? 'requested')),
                 'stats' => $this->manager->stats(),
@@ -419,19 +409,6 @@ final class Server
             ],
             default => throw new EgressException("unknown op: {$op}"),
         };
-    }
-
-    /**
-     * Destroy the one handle, report the warm-up cost, then let the loop exit so a
-     * successor can bind the socket.
-     *
-     * @return array<string, mixed>
-     */
-    private function handoffAndStop(): array
-    {
-        $handoff = $this->manager->handoff();
-        $this->stop();
-        return $handoff->toArray();
     }
 
     private function doRequest(array $args): array
