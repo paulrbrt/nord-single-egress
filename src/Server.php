@@ -96,7 +96,6 @@ final class Server
         $clients = [];
         try {
             while ($this->running) {
-                $now = microtime(true);
                 $read = [$this->socket];
                 $write = [];
                 foreach ($clients as $client) {
@@ -107,14 +106,11 @@ final class Server
                 }
                 $except = null;
                 $wait = self::SELECT_TIMEOUT_SECONDS;
-                if ($deadline !== null) {
-                    $wait = max(0.0, min($wait, $deadline - $now));
-                }
                 $seconds = (int)$wait;
                 $micros = (int)round(($wait - $seconds) * 1_000_000);
                 $ready = @stream_select($read, $write, $except, $seconds, $micros);
                 if ($ready === false) {
-                    // Interrupted by a signal: re-check the deadline and go on.
+                    // Interrupted by a signal: go on.
                     continue;
                 }
                 foreach ($read as $stream) {

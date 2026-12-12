@@ -18,7 +18,7 @@ namespace NordSingleEgress;
  *   and marked stale. An egress layer must not lose its server list because
  *   the provider's API hiccuped.
  * - Single-flight: one process fetches while the others read the cache, via
- *   the same flock pattern the gates use.
+ *   an flock-serialised cache file.
  *
  * The transport is injectable so the whole thing is testable offline.
  */

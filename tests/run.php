@@ -239,7 +239,8 @@ $ohManager->rotate('teardown');
 check('teardown destroys the last handle', $ohTransports[1]->isOpen() === false);
 
 // Minting is unconditional: rotations keep minting past any old window
-// count, and every predecessor is destroyed before its replacement opens.
+// count. (Predecessor-closed-before-open ordering is pinned by the
+// events check above.)
 $stateDir = tmp_dir();
 $umTransports = [];
 $umManager = new Manager(
@@ -996,22 +997,6 @@ for ($i = 0; $i < 2; $i++) {
 check('ledger: two transport failures keep it', $ledger->stateOf('e2') === RotationLedger::SERVING);
 $ledger->record('e2', RotationLedger::TRANSPORT);
 check('ledger: the third holds it', $ledger->stateOf('e2') === RotationLedger::HELD);
-
-// login budget
-$fresh = new RotationLedger(
-    $ldir . '/budget.json',
-    5, 300, 600, 6, 10,
-    static function () use (&$rclock): float { return $rclock; }
-);
-$allowed = 0;
-for ($i = 0; $i < 8; $i++) {
-    if ($fresh->mayLogin()) {
-        $fresh->noteLogin();
-        $allowed++;
-    }
-    $rclock += 3.1;
-}
-check('ledger: the login budget caps a burst at five per minute', $allowed === 5, (string)$allowed);
 
 // persistence: a new object sees the old state
 $reloaded = new RotationLedger(

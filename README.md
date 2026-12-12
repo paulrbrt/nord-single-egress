@@ -18,7 +18,7 @@ composer require paulrbrt/nord-single-egress
 It is **standalone and application-agnostic**. It knows nothing about the
 program that uses it: no domain names, no provider APIs, no business rules, no
 knowledge of what a request is *for*. Its whole vocabulary is origins, exits,
-tunnels, leases and logins.
+tunnels and logins.
 
 That is deliberate. An application that needs something this library does not
 model — retry policy, per-provider pacing, cache fallbacks, request shaping —
@@ -154,9 +154,7 @@ production:
 {
   "warm": [{"origin": "https://api.example.com", "exit": "nord=us-miami", "age_s": 412.7, "strikes": 0}],
   "warm_count": 1,
-  "rotations": 2,
-  "gate_wait_s": 0.0,
-  "sessions": {"limit": 10, "live": 1, "free": 9, "leases": []}
+  "rotations": 2
 }
 ```
 
@@ -175,9 +173,9 @@ It moves bytes through one exit. It has no opinion about your application:
 - **No provider knowledge.** It does not know which API you call, what a payload
   means, or how your app signs it. Any provider-specific adapter belongs in your
   code, on top of `Manager`.
-- **No queue of requests.** Every caller rides the one handle and the login
-  gate caps mints fail-fast; there is no work queue inside the process, no
-  admission wait, and nothing is buffered on your behalf.
+- **No queue of requests.** Every caller rides the one handle; minting is
+  unconditional; there is no work queue inside the process, no admission
+  wait, and nothing is buffered on your behalf.
 
 ## Runs anywhere PHP runs
 
@@ -185,22 +183,15 @@ This does not target shared hosting specifically. It runs on a dedicated
 server, a container, a VPS, or a cheap shared plan: wherever PHP 8.1+ with
 `ext-curl` runs and a long-lived foreground process is allowed.
 
-- **No required extensions beyond `curl` and `json`.** Optional, guarded
-  enhancements use `posix` (lease-owner liveness) and `pcntl` (signal
-  handling in the CLI entry point) only when present; without them the
-  library still runs, with lease-liveness falling back to TTL expiry.
+- **No required extensions beyond `curl` and `json`.** Optional `pcntl`
+  (signal handling in the CLI entry point) is used only when present.
 - **One process owns the tunnels.** `serve` is foreground; supervise it with
   systemd, a supervisor, a container init, or a cron relaunch — your choice.
 - **Cron-safe relaunch.** `serve` refuses to start when a live server already
   answers on the socket, so a `* * * * *` entry cannot unlink a working socket
-  out from under live traffic. Use `--runtime=NN` to bound each run below the
-  host's process cap:
-
-  ```cron
-  * * * * * /usr/bin/php /path/bin/nord-egress serve --runtime=55 --config=/path/config.php
-  ```
-- **State lives in your app directory.** The socket, the gate lock and its state
-  file all live under `state_dir`; nothing needs a system path.
+  out from under live traffic.
+- **State lives in your app directory.** The socket, walk state and catalogue
+  cache all live under `state_dir`; nothing needs a system path.
 - Small footprint: the process holds one handle and a handful of
   descriptors, so it fits a cheap shared plan alongside the website.
 
@@ -211,9 +202,9 @@ composer test          # or: php tests/run.php
 ```
 
 The suite uses an in-memory transport and a temporary state directory: no
-network, no VPN, no credentials. It covers the gate's spacing, one-handle
-reuse, destroy-before-mint, the mint budget, rotation dwell, the retry
-ladder, and a real client/server roundtrip over a unix socket.
+network, no VPN, no credentials. It covers one-handle reuse,
+destroy-before-mint, unconditional rotation mints, rotation dwell, the
+retry ladder, and a real client/server roundtrip over a unix socket.
 
 ## When not to use this
 

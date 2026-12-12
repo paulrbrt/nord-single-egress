@@ -58,10 +58,6 @@ final class RotationLedger
     public const ROTATIONS_HARD_PER_H = 6;
     /** Distinct servers the fleet may touch per hour (credential-sharing shape). */
     public const DISTINCT_SERVERS_PER_H = 10;
-    /** New logins allowed per window, and the minimum spacing between them. */
-    public const LOGINS_PER_WINDOW = 5;
-    public const LOGIN_WINDOW_S = 60;
-    public const LOGIN_MIN_GAP_S = 3.0;
     /** Failed rehab probes before an exit is retired. */
     public const REHABS_MAX = 3;
     /** Recovery evidence: good reads before a held exit is trusted again. */
@@ -72,13 +68,10 @@ final class RotationLedger
     private array $exits = [];
     /** @var list<float> rotation timestamps */
     private array $rotations = [];
-    /** @var list<float> login timestamps */
-    private array $logins = [];
     /** @var list<array<string, mixed>> rotation log rows */
     private array $log = [];
 
     private ?float $lastRotationAt = null;
-    private ?float $lastLoginAt = null;
     private ?string $pinned = null;
     /** @var array<string, list<float>> per-exit claim stamps inside the window */
     private array $claims = [];
@@ -241,32 +234,6 @@ final class RotationLedger
         }
         $state = (string)$row['state'];
         return $state === self::WARM || $state === self::SERVING;
-    }
-
-    /** May the fleet open one more authenticated session now? */
-    public function mayLogin(): bool
-    {
-        $now = $this->clock();
-        $this->logins = array_values(array_filter(
-            $this->logins,
-            static fn(float $ts): bool => $now - $ts < self::LOGIN_WINDOW_S
-        ));
-        if (count($this->logins) >= self::LOGINS_PER_WINDOW) {
-            return false;
-        }
-        if ($this->lastLoginAt !== null && $now - $this->lastLoginAt < self::LOGIN_MIN_GAP_S) {
-            return false;
-        }
-        return true;
-    }
-
-    public function noteLogin(): void
-    {
-        $this->transact(function (): void {
-            $now = $this->clock();
-            $this->logins[] = $now;
-            $this->lastLoginAt = $now;
-        });
     }
 
     /**
@@ -492,10 +459,6 @@ final class RotationLedger
             'exits' => count($this->exits),
             'states' => $states,
             'rotations_last_hour' => count($this->rotations),
-            'logins_last_minute' => count(array_filter(
-                $this->logins,
-                static fn(float $ts): bool => $now - $ts < self::LOGIN_WINDOW_S
-            )),
             'last_rotation_at' => $this->lastRotationAt,
         ];
     }
@@ -506,12 +469,10 @@ final class RotationLedger
         return [
             'exits' => $this->exits,
             'rotations' => $this->rotations,
-            'logins' => $this->logins,
             'claims' => $this->claims,
             'log' => $this->log,
             'pinned' => $this->pinned,
             'last_rotation_at' => $this->lastRotationAt,
-            'last_login_at' => $this->lastLoginAt,
             'format' => 1,
         ];
     }
@@ -521,12 +482,10 @@ final class RotationLedger
     {
         $this->exits = is_array($state['exits'] ?? null) ? $state['exits'] : [];
         $this->rotations = is_array($state['rotations'] ?? null) ? array_values($state['rotations']) : [];
-        $this->logins = is_array($state['logins'] ?? null) ? array_values($state['logins']) : [];
         $this->claims = is_array($state['claims'] ?? null) ? $state['claims'] : [];
         $this->log = is_array($state['log'] ?? null) ? array_values($state['log']) : [];
         $this->pinned = isset($state['pinned']) ? (string)$state['pinned'] : null;
         $this->lastRotationAt = isset($state['last_rotation_at']) ? (float)$state['last_rotation_at'] : null;
-        $this->lastLoginAt = isset($state['last_login_at']) ? (float)$state['last_login_at'] : null;
     }
 
     private function load(): void

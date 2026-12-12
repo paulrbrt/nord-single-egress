@@ -1314,10 +1314,10 @@ second bind on a live socket, and its lock makes the check-and-bind atomic:
 
 ```bash
 # every minute: start the process if it is not already serving
-php /path/to/bin/nord-egress serve --config=/path/to/config.php --runtime=3000
+php /path/to/bin/nord-egress serve --config=/path/to/config.php
 ```
 
-State (socket, lock, gate files) lives under the configured `state_dir`;
+State (socket, lock, walk/catalogue state files) lives under the configured `state_dir`;
 choose a path your account owns and keep it out of any document root.
 
 The serve loop accepts connections, reads one JSON line per request, answers,
@@ -1395,12 +1395,10 @@ timeout must sit under that in turn.
 3. **Recycle before the host's process cap.** Track uptime in the loop; when it
    nears the cap, spawn a replacement, wait until its socket answers, then
    exit. The old handle is destroyed as the old process ends and the
-   successor mints exactly one, inside the same login rate. Callers retry
+   successor mints exactly one. Callers retry
    the same request id, so the restart is a retry, not an outage.
 4. **Never fork the worker to make it concurrent.** A forked child gets its
-   own connection cache and its own authenticated sessions, and a child that
-   inherits a cross-process gate reservation must re-acquire one with a zero
-   wait budget, which blocks. Measured on a shared lsphp host: the serial
+   own connection cache and its own authenticated sessions. Measured on a shared lsphp host: the serial
    worker answered a ping in ~0 ms and one live read in 0.59 s; a preforked
    variant degraded the ping to a 5 s timeout and the read to 21 s. Do the
    concurrency inside the process (a curl multi handle), not with more
