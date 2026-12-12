@@ -138,7 +138,7 @@ check('the login rate default is the account contract (3 per 600 s)',
 check('the session cap default is the account device cap (10)',
     $baseline->maxConcurrentSessions === 10);
 check('the dwell and lease defaults',
-    $baseline->rotationDwellSeconds === 300 && $baseline->sessionLeaseSeconds === 900);
+    $baseline->rotationDwellSeconds === 0 && $baseline->sessionLeaseSeconds === 900);
 $defaultManager = new Manager(
     Config::fromArray([
         'state_dir' => tmp_dir(),
@@ -582,13 +582,13 @@ $walkManager2 = new Manager(
     $catalogueProvider,
 );
 $walkManager2->request('origin-a', 'GET', 'https://example.test/walk4');
-check('the resumed walk passes over noted exits', end($walkTransports)->exit?->id === 'w2',
+check('the resumed walk retries noted exits immediately (no note suppression)', end($walkTransports)->exit?->id === 'w1',
     'last=' . (end($walkTransports)->exit?->id ?? ''));
 $walkClock = 10_000.0 + Manager::WALK_NOTE_TTL_S + 1;
 $walkManager2->rotate('test');
 $walkManager2->request('origin-a', 'GET', 'https://example.test/walk5');
-check('expired notes clear automatically and the exit serves again',
-    end($walkTransports)->exit?->id === 'w3',
+check('the walk continues forwards past the last served exit',
+    end($walkTransports)->exit?->id === 'w2',
     'last=' . (end($walkTransports)->exit?->id ?? ''));
 
 // Dedicated IP and virtual-location catalogue rows never enter the walk:

@@ -24,16 +24,16 @@ namespace NordSingleEgress;
  * - **The walk rotates forwards until one serves.** Candidates come from
  *   the configured paths or, when none are configured, from the provider
  *   catalogue. A persisted cursor walks them in order; every shed, death
- *   or auth refusal is destroyed completely, noted in a small cache, and
- *   passed over until its note expires on its own. The cursor and the
- *   notes survive restarts.
+ *   or auth refusal is destroyed completely and noted in a small cache.
+ *   Notes never suppress the walk: rotation is immediate and the cursor
+ *   keeps moving forwards. The cursor and the notes survive restarts.
  * - **Logins paced, never queued.** A mint takes the login gate first
  *   (default 3 per 600 s per credential), fail-fast: a refused mint
  *   surfaces immediately and no request ever waits.
- * - **Rotation is pressure-driven and dwell-limited.** A dead handle or a
- *   caller's pressure report moves the exit, but never more often than
- *   the dwell. The dwell never delays a request: requests ride the live
- *   handle or mint on the landing exit.
+ * - **Rotation is immediate.** A dead handle or a caller's pressure
+ *   report moves the exit at once (the dwell knob defaults to 0). The
+ *   dwell never delays a request: requests ride the live handle or mint
+ *   on the landing exit.
  * - **A pressured exit is passed over.** After a pressure report the next
  *   mint prefers exits standing unpressured; a successful open clears
  *   the pressure. Nothing rests on a timer.
@@ -67,8 +67,9 @@ class Manager
     /** @var array<string, array{pressure: int}> keyed by exit id */
     private array $exitPressure = [];
 
-    /** Seconds a shed note keeps an exit out of the walk. */
-    public const WALK_NOTE_TTL_S = 600;
+    /** Seconds a shed note keeps an exit out of the walk. 0: notes are
+     *  evidence only and never suppress the walk. */
+    public const WALK_NOTE_TTL_S = 0;
 
     /** Hard cap on noted exits in the walk cache; oldest notes expire first. */
     public const WALK_CACHE_MAX = 128;
@@ -457,9 +458,9 @@ class Manager
      * request mint a fresh one on the landing exit. One login, spent at
      * the gate's rate, only when a request actually needs the handle.
      *
-     * Rate-limited by `rotationDwellSeconds`; a rotation inside the dwell
-     * is refused and reported instead of fighting the provider every
-     * second. The refusal never delays a request.
+     * Immediate unless `rotationDwellSeconds` is configured positive: a
+     * rotation inside a configured dwell is refused and reported. The
+     * refusal never delays a request.
      */
     public function rotate(string $reason = 'manual'): bool
     {
@@ -490,7 +491,7 @@ class Manager
      * exit clears the pressure. Reports with no live handle are ignored:
      * there is no exit to attribute them to.
      *
-     * @return bool true when the exit actually moved (rotation respects the dwell)
+     * @return bool true when the exit actually moved
      */
     public function reportPressure(string $origin, string $kind = 'empty'): bool
     {

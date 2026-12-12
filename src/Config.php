@@ -128,7 +128,7 @@ final class Config
             (float)($raw['request_timeout_seconds'] ?? self::DEFAULT_REQUEST_TIMEOUT_S),
             (int)($raw['login_limit'] ?? 3),
             (int)($raw['login_window_seconds'] ?? 600),
-            (int)($raw['rotation_dwell_seconds'] ?? 300),
+            (int)($raw['rotation_dwell_seconds'] ?? 0),
             isset($raw['pin']) ? (string)$raw['pin'] : null,
             (string)($raw['login_gate_key'] ?? 'credential'),
             (int)($raw['max_concurrent_sessions'] ?? 10),
