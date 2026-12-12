@@ -22,7 +22,7 @@ namespace NordSingleEgress;
  *   request that hit it, and that is all. Rotating a refused credential
  *   across more hosts only spends more logins; resting it manufactures
  *   an outage out of a one-request failure;
- * - rotations per hour are soft-warned then hard-refused and the distinct
+ * - rotations per hour are hard-refused past the bound and the distinct
  *   servers touched per hour are bounded, because the provider meters
  *   authenticated sessions per credential;
  * - an exit returns only on evidence (a successful probe), never on a timer.
@@ -53,8 +53,7 @@ final class RotationLedger
     public const DWELL_S = 300;
     /** Minimum gap between two rotations of the fleet. */
     public const ROTATION_GAP_S = 600;
-    /** Rotations allowed per hour: soft warns, hard refuses. */
-    public const ROTATIONS_SOFT_PER_H = 3;
+    /** Rotations refused per hour past this bound. */
     public const ROTATIONS_HARD_PER_H = 6;
     /** Distinct servers the fleet may touch per hour (credential-sharing shape). */
     public const DISTINCT_SERVERS_PER_H = 10;
