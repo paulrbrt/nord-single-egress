@@ -19,7 +19,7 @@ namespace NordSingleEgress;
  */
 final class Server
 {
-    /** How long one select may block before the loop re-checks its deadline. */
+    /** How long one select may block before the loop iterates again. */
     private const SELECT_TIMEOUT_SECONDS = 0.2;
 
     /** Read size per client; keeps one peer from forcing a huge allocation. */

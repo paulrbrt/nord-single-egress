@@ -22,9 +22,9 @@ namespace NordSingleEgress;
  *   request that hit it, and that is all. Rotating a refused credential
  *   across more hosts only spends more logins; resting it manufactures
  *   an outage out of a one-request failure;
- * - the fleet may only open a bounded number of sessions per minute and may
- *   only touch a bounded number of distinct servers per hour, because the
- *   provider meters authenticated sessions per credential;
+ * - rotations per hour are soft-warned then hard-refused and the distinct
+ *   servers touched per hour are bounded, because the provider meters
+ *   authenticated sessions per credential;
  * - an exit returns only on evidence (a successful probe), never on a timer.
  *
  * This class knows nothing about any application: outcomes come in as
