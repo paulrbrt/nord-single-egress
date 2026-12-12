@@ -150,7 +150,6 @@ final class Client
         if (!$reply['ok']) {
             $message = $reply['error'] ?? 'unknown egress error';
             throw match ($reply['kind']) {
-                'gate' => new GateBusy($message),
                 'transport' => new TransportException($message),
                 default => new EgressException($message),
             };

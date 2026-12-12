@@ -62,9 +62,7 @@ starting cold.
 
 | Piece | What it does |
 |---|---|
-| `SessionGate` | **The concurrent-session limit**: a lease on the one live handle per process, released when the handle is destroyed, reaped when a process dies. Bounds live handles across processes to the account cap. |
-| `LoginGate` | Cross-process **rate** gate: at most `login_limit` logins per `login_window_seconds`, enforced with `flock` + a state file. Fail-fast in the serving path — a spent window is a `GateBusy`, never a queue (`login_limit: 0` disables it). |
-| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit. |
+| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit. Minting is unconditional — the library keeps no login-rate or session-count accounting; the provider enforces its own account limits. |
 | `CurlTransport` | The real network transport: the one reusable curl handle, keep-alive, proxy credential, HTTP/2. |
 | `Server` / `Client` | A unix-socket JSON-line protocol. A worker can be restarted freely — it never held a tunnel. |
 | `bin/nord-egress` | `serve`, `request`, `stats`, `rotate`. |
@@ -122,19 +120,18 @@ usual. Measured on NordVPN, a 407 follows the EXIT more often than the
 credential (one client, one second, one exit serving while another refused),
 and the account's real limit is concurrent tunnels, not logins - so the shape
 that keeps 407 rare is architectural, not punitive: one process holds the
-tunnels, the concurrent-session gate caps how many stand open, and the exit
-set stays small enough that every member is known to serve.
+one tunnel, and the exit set stays small enough that every member is
+known to serve.
 
 ## The rules it encodes
 
 1. **A login is spent only when no handle exists.** There is no timer that
-   logs in: a mint takes the session lease and the login gate first, so a
-   failed open still costs what the provider saw, and healthy traffic on the
-   live handle costs nothing at all.
+   logs in and no gate in front of a mint: a failed open costs what the
+   provider saw, and healthy traffic on the live handle costs nothing at all.
 2. **Reuse beats re-open.** Every origin rides the one live handle. Fresh
    handles are for first use, rotations and deaths only.
-3. **One handle, never two.** Rotation, death and lease loss all
-   destroy the handle completely — close, lease release, state dropped —
+3. **One handle, never two.** Rotation and death both
+   destroy the handle completely — close, state dropped —
    before anything opens its replacement; the latest connection is the
    only one that exists.
 4. **Rotation is immediate and measured.** It happens on the first shed

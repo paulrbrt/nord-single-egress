@@ -9,7 +9,7 @@ namespace NordSingleEgress;
  *
  * Request  {"id":"<hex>","op":"request|stats|rotate|pressure","args":{...}}
  * Reply    {"id":"<hex>","ok":true,"result":{...}}
- *          {"id":"<hex>","ok":false,"error":"...","kind":"gate|transport|..."}
+ *          {"id":"<hex>","ok":false,"error":"...","kind":"transport|..."}
  */
 final class Protocol
 {

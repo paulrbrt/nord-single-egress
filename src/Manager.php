@@ -18,18 +18,15 @@ namespace NordSingleEgress;
  * ## What it guarantees
  *
  * - **Reuse first.** A live handle serves every origin; no new login.
- * - **Destroy before mint.** Rotation, a dead tunnel, lease loss and
- *   destruct all close the handle completely before anything opens its
- *   replacement. There is never a moment with two live handles.
+ * - **Destroy before mint.** Rotation, a dead tunnel and destruct all
+ *   close the handle completely before anything opens its replacement.
+ *   There is never a moment with two live handles.
  * - **The walk rotates forwards until one serves.** Candidates come from
  *   the configured paths or, when none are configured, from the provider
  *   catalogue. A persisted cursor walks them in order; every shed, death
  *   or auth refusal is destroyed completely and noted in a small cache.
  *   Notes never suppress the walk: rotation is immediate and the cursor
  *   keeps moving forwards. The cursor and the notes survive restarts.
- * - **Logins paced, never queued.** A mint takes the login gate first
- *   (default 3 per 600 s per credential), fail-fast: a refused mint
- *   surfaces immediately and no request ever waits.
  * - **Rotation is immediate.** A dead handle or a caller's pressure
  *   report moves the exit at once (the dwell knob defaults to 0). The
  *   dwell never delays a request: requests ride the live handle or mint
@@ -38,8 +35,8 @@ namespace NordSingleEgress;
  *   mint prefers exits standing unpressured; a successful open clears
  *   the pressure. Nothing rests on a timer.
  * - **Restart is kill-and-respawn.** Supervision owns restarts: a stopped
- *   process's successor mints its one handle on first use, inside the
- *   same login rate. No handover ceremony, no warm-up budget.
+ *   process's successor mints its one handle on first use. No handover
+ *   ceremony, no warm-up budget.
  *
  * Server selection is the CONSUMER's policy, never the library's: which
  * exits are candidates, which are excluded, and which one a new tunnel
@@ -55,7 +52,7 @@ class Manager
     /**
      * The one live tunnel, or null between destroy and mint.
      *
-     * @var array{transport: Transport, path: ExitPath, opened: float, strikes: int, lease: ?string}|null
+     * @var array{transport: Transport, path: ExitPath, opened: float, strikes: int}|null
      */
     private ?array $live = null;
 
@@ -93,46 +90,12 @@ class Manager
     /** @var \Closure(): float */
     private \Closure $now;
 
-    private ?SessionGate $sessionGate;
-
-    /** Release attempts that failed (the lease is reaped by expiry). */
-    private int $releaseFailures = 0;
-
     public function __construct(
         private readonly Config $config,
-        private readonly LoginGate $gate,
         ?callable $factory = null,
         ?\Closure $now = null,
-        ?SessionGate $sessionGate = null,
         ?callable $catalogueProvider = null,
     ) {
-        // THE CONCURRENT CAP IS THE ACCOUNT'S DEVICE LIMIT. When it is
-        // configured, the one tunnel takes a lease before it opens and
-        // gives it back when it is destroyed, so healthy churn (reconnects,
-        // rotations, restarts) never exceeds the cap from this process.
-        $this->sessionGate = $sessionGate;
-        if ($this->sessionGate === null && $this->config->maxConcurrentSessions > 0) {
-            // FAIL FAST at the cap: this manager is called from a
-            // single-threaded server, so a multi-second gate wait would freeze
-            // every other client. A gate that cannot be built fails
-            // construction loudly: a cap silently off is not a degraded mode,
-            // it is an unbounded tunnel owner.
-            try {
-                $this->sessionGate = new SessionGate(
-                    $this->config->stateDir,
-                    $this->config->maxConcurrentSessions,
-                    $this->config->sessionLeaseSeconds,
-                    0,
-                );
-            } catch (\Throwable $e) {
-                throw new EgressException(
-                    'session gate required by maxConcurrentSessions could not be built: '
-                    . $e->getMessage(),
-                    0,
-                    $e,
-                );
-            }
-        }
         $this->factory = $factory !== null
             ? \Closure::fromCallable($factory)
             : static fn (): Transport => new CurlTransport();
@@ -151,8 +114,6 @@ class Manager
      *
      * @param array<string, string> $headers
      * @throws TransportException when the handle dies twice
-     * @throws GateBusy when the login/session gate refuses a mint (fail-fast)
-     * @throws EgressException on gate state failures
      */
     public function request(
         string $origin,
@@ -217,49 +178,16 @@ class Manager
      * The one live handle, minting it if none exists.
      *
      * Mint discipline: the old handle is destroyed completely BEFORE the
-     * replacement is opened — close, lease release, state dropped — so at
-     * no instant do two provider connections exist in this process.
+     * replacement is opened — close, state dropped — so at no instant do
+     * two provider connections exist in this process.
      */
     private function ensureTransport(): Transport
     {
         if ($this->live !== null) {
             if (!$this->live['transport']->isOpen()) {
-                // A transport that closed itself still holds a lease: destroy
-                // it through the one path that closes and releases.
                 $this->destroyLive();
             } else {
-                // A live handle whose lease has expired is NOT counted by the
-                // gate any more: reusing it would silently exceed the
-                // concurrent cap. Destroy it before re-minting.
-                $lease = $this->live['lease'] ?? null;
-                if ($lease === null || $this->sessionGate === null
-                    || $this->sessionGate->touch((string)$lease, $this->config->loginGateKey)) {
-                    return $this->live['transport'];
-                }
-                $this->destroyLive();
-            }
-        }
-
-        // A CONCURRENT LEASE, when the account is limited by open tunnels.
-        // It is taken BEFORE the handle opens: a failure to open still holds
-        // a real session at the provider until it is closed. Fail-fast:
-        // the gate is built with wait 0, so a refusal surfaces at once.
-        $lease = null;
-        if ($this->sessionGate !== null) {
-            $lease = $this->sessionGate->acquire($this->config->loginGateKey);
-        }
-        // The login rate gate: taken before every mint, fail-fast. With one
-        // handle ever, mints happen only on first use, death and rotation,
-        // so the default 3 per 600 s is a backstop against shed storms,
-        // never a queue. 0 = the caller asserts no rate limit.
-        if ($this->config->loginLimit > 0) {
-            try {
-                $this->gate->acquire($this->config->loginGateKey);
-            } catch (\Throwable $e) {
-                if ($lease !== null) {
-                    $this->sessionGate?->release($lease, $this->config->loginGateKey);
-                }
-                throw $e;
+                return $this->live['transport'];
             }
         }
 
@@ -270,7 +198,7 @@ class Manager
             $transport->open($exit);
         } catch (\Throwable $e) {
             // The transport may have reached the provider before it threw:
-            // close it, or the lease is freed while a real session stays open.
+            // close it.
             if ($transport instanceof Transport) {
                 try {
                     $transport->close();
@@ -280,9 +208,6 @@ class Manager
             // Destroyed completely; note the exit so the walk passes over
             // it and continues forwards on the next mint.
             $this->noteExitShed($exit->id);
-            if ($lease !== null) {
-                $this->sessionGate?->release($lease, $this->config->loginGateKey);
-            }
             throw $e;
         }
 
@@ -291,7 +216,6 @@ class Manager
             'path' => $exit,
             'opened' => ($this->now)(),
             'strikes' => 0,
-            'lease' => $lease,
         ];
         $this->servedOrigins = [];
         // A successful open is the evidence that clears this exit's pressure
@@ -303,18 +227,18 @@ class Manager
     }
 
     /**
-     * Destroy the live handle completely: close it, release its lease, drop
-     * every reference. This is the only teardown path — rotation, death,
-     * lease loss and destruct all go through here, and a new handle is
-     * minted only after this returns.
+     * Destroy the live handle completely: close it and drop every
+     * reference. This is the only teardown path — rotation, death and
+     * destruct all go through here, and a new handle is minted only after
+     * this returns.
      */
     private function destroyLive(): void
     {
         if ($this->live === null) {
             return;
         }
-        // Drop state BEFORE any I/O or gate call: if close() or release()
-        // throws, the handle must not stay live holding a lease forever.
+        // Drop state BEFORE any I/O: if close() throws, the handle must
+        // not stay live.
         $row = $this->live;
         $this->live = null;
         $this->servedOrigins = [];
@@ -323,18 +247,6 @@ class Manager
             $row['transport']->close();
         } catch (\Throwable) {
             // A close that throws is still a destroyed handle for our purposes.
-        }
-        if (($row['lease'] ?? null) !== null) {
-            try {
-                // The session is really closed: give the concurrent slot back
-                // at once rather than waiting for the lease to expire.
-                $this->sessionGate?->release((string)$row['lease'], $this->config->loginGateKey);
-            } catch (\Throwable $e) {
-                // The lease expires on its own; a close path must not throw,
-                // but a silent capacity leak is worth a log line.
-                ++$this->releaseFailures;
-                @error_log('nord-egress: session lease release failed: ' . $e->getMessage());
-            }
         }
     }
 
@@ -379,7 +291,7 @@ class Manager
      * yet expired, and advance the cursor past it; the cursor is saved
      * before the mint, so a restart resumes the walk where it stopped.
      * When every candidate is noted, the longest-noted exit is retried —
-     * rotation keeps walking forwards and the login gate paces the mints.
+     * rotation keeps walking forwards.
      * A successful open clears that exit's note. A consumer overrides
      * this to impose its own order (freshest-validated, provider-reported
      * health, ...); the walk state still records notes and cursor.
@@ -455,8 +367,8 @@ class Manager
 
     /**
      * Move the exit: destroy the live handle completely and let the next
-     * request mint a fresh one on the landing exit. One login, spent at
-     * the gate's rate, only when a request actually needs the handle.
+     * request mint a fresh one on the landing exit, only when a request
+     * actually needs the handle.
      *
      * Immediate unless `rotationDwellSeconds` is configured positive: a
      * rotation inside a configured dwell is refused and reported. The
@@ -532,37 +444,9 @@ class Manager
             'walk_cursor' => $this->walkCursor,
             'walk_noted' => count($this->walkNoted),
             'last_rotation_at' => $this->lastRotationAt,
-            'gate_wait_s' => $this->config->loginLimit > 0
-                ? round($this->gate->remaining($this->config->loginGateKey), 3)
-                : null,
-            'sessions' => $this->sessionGate?->status($this->config->loginGateKey),
-            'lease_release_failures' => $this->releaseFailures,
             'paths' => array_map(static fn (ExitPath $p): array => $p->toArray(), $this->config->paths),
             'pressure' => $pressure,
         ];
-    }
-
-    /**
-     * Refresh the live lease, dropping the handle if its lease was lost.
-     *
-     * Call this from the serving loop (every lease_seconds/3): a handle
-     * that sits idle between requests must not expire out of the cap, and
-     * a lease lost to a crashed sibling must not keep a dead handle live.
-     *
-     * @return int number of handles dropped (0 or 1)
-     */
-    public function heartbeat(): int
-    {
-        if ($this->sessionGate === null || $this->live === null) {
-            return 0;
-        }
-        $lease = $this->live['lease'] ?? null;
-        if ($lease !== null
-            && !$this->sessionGate->touch((string)$lease, $this->config->loginGateKey)) {
-            $this->destroyLive();
-            return 1;
-        }
-        return 0;
     }
 
     /**
@@ -643,7 +527,7 @@ class Manager
         }
     }
 
-    /** Persist cursor + notes under the state lock pattern the gates use. */
+    /** Persist cursor + notes. */
     private function saveWalkState(): void
     {
         try {

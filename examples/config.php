@@ -23,24 +23,8 @@ return [
     'catalogue_username' => getenv('EGRESS_USERNAME') ?: 'replace-me',
     'catalogue_password' => getenv('EGRESS_PASSWORD') ?: 'replace-me',
 
-    // Where the gate state and the socket live.
+    // Where the state and the socket live.
     'state_dir' => getenv('EGRESS_STATE_DIR') ?: sys_get_temp_dir() . '/nord-single-egress',
-
-    // THE TWO ACCOUNT LIMITS, BOTH REAL ON NORDVPN.
-    //
-    // Concurrent sessions: the number of tunnels that may be OPEN at once
-    // (10 devices per account, shared with your own devices). The Manager
-    // holds one handle ever, so this binds across processes. 0 disables it.
-    'max_concurrent_sessions' => 10,
-    // How long a lease survives if the holder dies without releasing it.
-    'session_lease_seconds' => 900,
-
-    // Login rate per credential: 3 logins per 10 minutes on NordVPN. Only
-    // minting the one handle spends a login, and the old handle is destroyed
-    // before a new one mints, so this is a fail-fast backstop, never a queue.
-    // Set 0 only when your provider provably does not rate-limit logins.
-    'login_limit' => 3,
-    'login_window_seconds' => 600,
 
     // Never move the exit more often than this.
     'rotation_dwell_seconds' => 300,

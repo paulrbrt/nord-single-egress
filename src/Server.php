@@ -9,7 +9,7 @@ namespace NordSingleEgress;
  *
  * It listens on a unix socket and answers JSON lines. Workers do not open
  * their own connections; they ask here. That is the whole single-device shape:
- * one process, one gate, one handle — however many callers there are.
+ * one process, one handle — however many callers there are.
  *
  * One process serves MANY connections: the loop selects over the listener and
  * every accepted client, so a worker that holds its socket open between calls
@@ -95,26 +95,8 @@ final class Server
         /** @var array<int, array{stream: resource, buffer: string, out: string, partial_since: float, closing: bool}> $clients */
         $clients = [];
         try {
-            // Heartbeat interval: a third of the lease keeps the idle handle
-            // counted by the concurrent gate (a lease that expires under an
-            // OPEN tunnel would let another process exceed the cap).
-            $heartbeatS = 0.0;
-            $leaseS = $this->config->sessionLeaseSeconds;
-            if ($this->config->maxConcurrentSessions > 0) {
-                $heartbeatS = max(1.0, $leaseS / 3.0);
-            }
-            $lastHeartbeat = 0.0;
             while ($this->running) {
                 $now = microtime(true);
-                if ($heartbeatS > 0.0 && $now - $lastHeartbeat >= $heartbeatS) {
-                    $lastHeartbeat = $now;
-                    try {
-                        $this->manager->heartbeat();
-                    } catch (\Throwable $e) {
-                        // Gate trouble must not kill the serving loop.
-                    }
-                }
-
                 $read = [$this->socket];
                 $write = [];
                 foreach ($clients as $client) {
@@ -378,8 +360,6 @@ final class Server
             $id = $request['id'];
             $reply = $this->dispatch($request['op'], $request['args']);
             return Protocol::encodeReply($id, $reply);
-        } catch (GateBusy $e) {
-            return Protocol::encodeError($id, $e->getMessage(), 'gate');
         } catch (TransportException $e) {
             return Protocol::encodeError($id, $e->getMessage(), 'transport');
         } catch (\Throwable $e) {

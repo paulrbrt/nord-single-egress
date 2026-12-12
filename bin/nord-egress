@@ -25,7 +25,6 @@ spl_autoload_register(static function (string $class) use ($root): void {
 use NordSingleEgress\AlreadyServed;
 use NordSingleEgress\Client;
 use NordSingleEgress\Config;
-use NordSingleEgress\LoginGate;
 use NordSingleEgress\Manager;
 use NordSingleEgress\Server;
 
@@ -37,7 +36,7 @@ function usage(int $code): never
 
       serve     run the single egress process (foreground; supervise it)
       request   one HTTP request through the running process
-      stats     the warm handle, rotations, gate state
+      stats     the warm handle, rotations
       rotate    move to another exit now (respects the dwell)
 
     Options
@@ -98,20 +97,11 @@ try {
             fwrite(STDERR, "nord-egress: already served on {$config->socketPath}\n");
             exit(0);
         }
-        // The login gate is fail-fast (wait 0): this server is
-        // single-threaded, so a waiting acquire would freeze every client.
-        // A refused mint surfaces as GateBusy; the one-handle discipline is
-        // what keeps mints rare enough for the rate to hold. With
-        // loginLimit 0 the Manager never acquires it; the object is still
-        // built because LoginGate rejects a limit below 1.
-        $manager = new Manager(
-            $config,
-            new LoginGate($config->stateDir, max(1, $config->loginLimit), $config->loginWindowSeconds, 0),
-        );
+        $manager = new Manager($config);
         $server = new Server($manager, $config);
         // A host SIGTERM must run the loop's finally block (close tunnels,
-        // release session leases, remove the socket), not kill the process
-        // cold and leave leases and a stale socket behind.
+        // remove the socket), not kill the process cold and leave a stale
+        // socket behind.
         if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
             pcntl_async_signals(true);
             foreach ([SIGTERM, SIGINT] as $signal) {
