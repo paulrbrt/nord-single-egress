@@ -113,6 +113,7 @@ final class FakeTransport implements Transport
         array $headers = [],
         ?string $body = null,
         ?float $timeoutSeconds = null,
+        array $curlOptions = [],
     ): Response {
         if (!$this->open) {
             throw new TransportException('fake transport is closed');

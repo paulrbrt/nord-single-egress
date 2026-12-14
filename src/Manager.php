@@ -122,6 +122,7 @@ class Manager
         array $headers = [],
         ?string $body = null,
         ?float $timeoutSeconds = null,
+        array $curlOptions = [],
     ): Response {
         // Three attempts: the first failure is treated as a blip on the live
         // handle and retried on the SAME handle (no login spent); a second
@@ -159,6 +160,7 @@ class Manager
                     $headers,
                     $body,
                     $timeoutSeconds ?? $this->config->requestTimeoutSeconds,
+                    $curlOptions,
                 );
                 // A served request clears the strike count: only two STRAIGHT
                 // deaths may drop a healthy handle.

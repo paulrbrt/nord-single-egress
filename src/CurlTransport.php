@@ -147,6 +147,7 @@ final class CurlTransport implements Transport
         array $headers = [],
         ?string $body = null,
         ?float $timeoutSeconds = null,
+        array $curlOptions = [],
     ): Response {
         if (!$this->handle instanceof \CurlHandle) {
             throw new TransportException('transport is not open');
@@ -209,6 +210,12 @@ final class CurlTransport implements Transport
         curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
         if ($body === null) {
             curl_setopt($handle, CURLOPT_POST, false);
+        }
+        // Per-request transport options (TLS fingerprint / protocol
+        // constraints) are applied on the one handle immediately before the
+        // request; they never open another handle or connection.
+        if ($curlOptions !== []) {
+            curl_setopt_array($handle, $curlOptions);
         }
 
         $buffer = '';

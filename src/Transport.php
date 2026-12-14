@@ -34,6 +34,7 @@ interface Transport
         array $headers = [],
         ?string $body = null,
         ?float $timeoutSeconds = null,
+        array $curlOptions = [],
     ): Response;
 
     /** Number of tunnels opened in this process's lifetime (observability). */
