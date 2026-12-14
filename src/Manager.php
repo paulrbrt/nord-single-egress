@@ -129,20 +129,26 @@ class Manager
         // completely, the exit rotates when the dwell allows, and one fresh
         // attempt is made before the caller sees the error.
         $last = null;
-        // ONLY IDEMPOTENT METHODS MAY BE REPLAYED. A POST that reached the
-        // origin and lost its reply looks identical to one that never arrived,
-        // and re-sending it can apply the same action twice.
+        // ONLY IDEMPOTENT METHODS MAY BE REPLAYED after an ambiguous
+        // transport failure. A failure to mint or open the proxy tunnel
+        // (including a 407 refusal) never reached the origin, so it is
+        // safe to rotate to the next exit and try again for any method.
         $method = strtoupper($method);
-        $attempts = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true) ? 3 : 1;
-        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+        $idempotent = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true);
+        $attempt = 0;
+        while (true) {
+            $attempt++;
             try {
                 $transport = $this->ensureTransport();
             } catch (TransportException $e) {
-                // The mint itself failed (auth refusal, dead exit): the
-                // partial handle was destroyed and the exit noted inside
-                // ensureTransport. The walk continues on the next attempt.
+                // The mint itself failed: the partial handle was destroyed
+                // and the exit noted inside ensureTransport. The walk
+                // continues on the next exit; nothing reached the origin.
                 $last = $e;
-                continue;
+                if ($attempt < 8) {
+                    continue;
+                }
+                break;
             }
             $this->servedOrigins[$origin] = true;
             $this->lastOrigin = $origin;
@@ -160,24 +166,25 @@ class Manager
                 return $response;
             } catch (TransportException $e) {
                 $last = $e;
-                // A refused login (407 / SOCKS5 auth rejection) is the
-                // credential speaking, not a dead exit: fail this request
-                // only, count no strike, rotate nothing. Hammering the
-                // throttled credential across exits prolongs the throttle.
-                if (self::isAuthRefusal($e->getMessage())) {
-                    throw $e;
-                }
+                $authRefusal = self::isAuthRefusal($e->getMessage());
+                // A refused proxy login means this exit's tunnel is dead for
+                // us. Destroy the handle completely FIRST, then rotate; the
+                // next iteration mints on the next exit. This is safe for
+                // POST too because a CONNECT refusal never reached the origin.
                 if ($this->live !== null) {
                     $this->live['strikes']++;
-                    if ($this->live['strikes'] >= 2) {
+                    if ($authRefusal || $this->live['strikes'] >= 2) {
                         $this->noteExitShed($this->live['path']->id);
                         $this->destroyLive();
-                        $this->rotate('transport strikes');
+                        $this->rotate('transport failure');
                     }
                 }
+                if (($idempotent || $authRefusal) && $attempt < 8) {
+                    continue;
+                }
+                break;
             }
         }
-
         throw $last ?? new TransportException('unreachable');
     }
 
