@@ -33,7 +33,7 @@ final class Config
         public readonly string $stateDir,
         public readonly string $socketPath,
         public readonly float $requestTimeoutSeconds = self::DEFAULT_REQUEST_TIMEOUT_S,
-        public readonly int $rotationDwellSeconds = 300,
+        public readonly int $rotationDwellSeconds = 0,
         public readonly ?string $pin = null,
         public readonly ?string $catalogueUsername = null,
         public readonly ?string $cataloguePassword = null,

@@ -24,9 +24,9 @@ namespace NordSingleEgress;
  * - **The walk rotates forwards until one serves.** Candidates come from
  *   the configured paths or, when none are configured, from the provider
  *   catalogue. A persisted cursor walks them in order; every shed, death
- *   or auth refusal is destroyed completely and noted in a small cache.
- *   Notes never suppress the walk: rotation is immediate and the cursor
- *   keeps moving forwards. The cursor and the notes survive restarts.
+ *   or auth refusal is destroyed completely. Notes never suppress the
+ *   walk: rotation is immediate and the cursor keeps moving forwards.
+ *   The cursor survives restarts; shed notes are not retained.
  * - **Rotation is immediate.** A dead handle or a caller's pressure
  *   report moves the exit at once (the dwell knob defaults to 0). The
  *   dwell never delays a request: requests ride the live handle or mint
@@ -65,10 +65,10 @@ class Manager
     private array $exitPressure = [];
 
     /** Seconds a shed note keeps an exit out of the walk. 0: notes are
-     *  evidence only and never suppress the walk. */
+     *  pruned immediately and never suppress the walk. */
     public const WALK_NOTE_TTL_S = 0;
 
-    /** Hard cap on noted exits in the walk cache; oldest notes expire first. */
+    /** Hard cap on the noted-exit cache, evicting the oldest first. */
     public const WALK_CACHE_MAX = 128;
 
     private int $rotations = 0;
@@ -205,8 +205,8 @@ class Manager
                 } catch (\Throwable) {
                 }
             }
-            // Destroyed completely; note the exit so the walk passes over
-            // it and continues forwards on the next mint.
+            // Destroyed completely; the cursor already moved past this exit
+            // and the next mint continues forwards.
             $this->noteExitShed($exit->id);
             throw $e;
         }
@@ -287,14 +287,15 @@ class Manager
 
     /**
      * Which candidate a new tunnel uses. Default: the walk. From the
-     * persisted cursor, take the first candidate whose shed note has not
-     * yet expired, and advance the cursor past it; the cursor is saved
+     * persisted cursor, take the first candidate whose shed note is not
+     * present, and advance the cursor past it; the cursor is saved
      * before the mint, so a restart resumes the walk where it stopped.
-     * When every candidate is noted, the longest-noted exit is retried —
-     * rotation keeps walking forwards.
-     * A successful open clears that exit's note. A consumer overrides
-     * this to impose its own order (freshest-validated, provider-reported
-     * health, ...); the walk state still records notes and cursor.
+     * With the note TTL at 0, notes are pruned before selection and the
+     * walk is never suppressed; the oldest-note fallback only applies to
+     * a caller that configures a positive TTL. A successful open clears
+     * that exit's note. A consumer overrides this to impose its own order
+     * (freshest-validated, provider-reported health, ...); the walk state
+     * still records the cursor.
      *
      * @param list<ExitPath> $candidates
      * @param array<string, int> $usageById live handles per exit id (0 at mint time: the previous handle is destroyed before a mint chooses its exit)
@@ -559,9 +560,9 @@ class Manager
     }
 
     /**
-     * Expire shed notes older than the TTL and cap the cache size,
-     * evicting the oldest notes first. This is the periodic automatic
-     * clear: noted exits return to the walk on their own.
+     * Prune shed notes older than the TTL and cap the cache size,
+     * evicting the oldest notes first. With the TTL at 0 every note is
+     * removed immediately, so notes never suppress the walk.
      */
     private function pruneWalkNotes(float $now): void
     {
@@ -587,7 +588,7 @@ class Manager
         }
     }
 
-    /** Note an exit as shed: the walk passes over it until the note expires. */
+    /** Note an exit as shed, then prune: with TTL 0 the note is not retained. */
     private function noteExitShed(string $exitId): void
     {
         if ($exitId === '') {

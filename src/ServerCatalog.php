@@ -198,8 +198,14 @@ final class ServerCatalog
         if ($this->fetcher !== null) {
             return ($this->fetcher)($url, $etag, (int)$this->timeoutSeconds);
         }
+        try {
+            CurlTransport::acquireTransientHandle();
+        } catch (TransportException) {
+            throw new EgressException('catalog fetch refused: the single curl handle is live');
+        }
         $ch = curl_init($url);
         if ($ch === false) {
+            CurlTransport::releaseTransientHandle();
             throw new EgressException('catalog: curl_init failed');
         }
         $headers = ['Accept: application/json', 'Accept-Encoding: gzip'];
@@ -207,24 +213,30 @@ final class ServerCatalog
             $headers[] = 'If-None-Match: ' . $etag;
         }
         $respHeaders = [];
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_ENCODING => '',
-            CURLOPT_TIMEOUT => (int)$this->timeoutSeconds,
-            CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_HTTPHEADER => $headers,
-            CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$respHeaders): int {
-                $parts = explode(':', $line, 2);
-                if (count($parts) === 2) {
-                    $respHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
-                }
-                return strlen($line);
-            },
-        ]);
-        $body = curl_exec($ch);
-        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $err = curl_error($ch);
-        curl_close($ch);
+        try {
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_ENCODING => '',
+                CURLOPT_TIMEOUT => (int)$this->timeoutSeconds,
+                CURLOPT_CONNECTTIMEOUT => 10,
+                CURLOPT_HTTPHEADER => $headers,
+                CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$respHeaders): int {
+                    $parts = explode(':', $line, 2);
+                    if (count($parts) === 2) {
+                        $respHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+                    }
+                    return strlen($line);
+                },
+            ]);
+            $body = curl_exec($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            $err = curl_error($ch);
+        } finally {
+            curl_close($ch);
+            unset($ch);
+            $ch = null;
+            CurlTransport::releaseTransientHandle();
+        }
         if (!is_string($body)) {
             throw new EgressException('catalog fetch failed: ' . $err);
         }

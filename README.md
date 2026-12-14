@@ -49,14 +49,14 @@ exists — first use, rotation, death — with the old handle destroyed before
 its replacement opens.
 
 The naive shape — each worker opens its own tunnel when it needs one — spends
-a login per worker, re-logs after every recycle, and walks straight into the
+a login per worker, re-logs on every restart, and walks straight into the
 cap. People then buy more devices, more accounts, or more proxies to get around
 a limit that is really an architecture problem.
 
 The shape that works is the one a phone uses: **one process holds the one
-handle; everything else is a client of it.** Logins are metered in one place,
-every origin rides the same handle, and a restart hands over instead of
-starting cold.
+handle; everything else is a client of it.** Logins are spent in one place,
+every origin rides the same handle, and a restart mints its one handle on
+first use from the remembered pin.
 
 ## What you get
 
@@ -64,7 +64,7 @@ starting cold.
 |---|---|
 | `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit. Minting is unconditional — the library keeps no login-rate or session-count accounting; the provider enforces its own account limits. |
 | `CurlTransport` | The real network transport: the one reusable curl handle, keep-alive, proxy credential, HTTP/2. |
-| `Server` / `Client` | A unix-socket JSON-line protocol. A worker can be restarted freely — it never held a tunnel. |
+| `Server` / `Client` | A unix-socket JSON-line protocol. Callers are clients of the one process that owns the handle; restarting a caller never opens or loses a tunnel. |
 | `bin/nord-egress` | `serve`, `request`, `stats`, `rotate`. |
 
 ## Quick start
@@ -103,13 +103,14 @@ one cached fetch per TTL, ETag + gzip (kilobytes, not tens of megabytes), the
 last good snapshot served when the API fails, single-flight so a fleet of
 processes fetches once.
 
-`RotationLedger` decides what to do with it: each exit has a state, the evidence
-that moved it, and a score. It rotates only on proof (a sustained shed window,
-repeated transport deaths), never on a credential refusal, and it meters the
-fleet's logins and distinct servers per hour, because the provider meters
-authenticated sessions per credential. An exit held out on evidence returns
-only on evidence (a successful probe or a run of good reads) - nothing in this
-library rests, cools or penalises on a timer.
+`RotationLedger` is an optional cross-process record of what each exit did:
+state, evidence class and score, plus a rotation log and per-exit claim
+helpers for callers that want them. A credential refusal changes no state; an
+exit held out on evidence returns on a successful probe or a run of good reads,
+never on a timer. `Manager` walks and rotates without consulting it and the
+ledger never paces a mint; its optional `rotationCandidate()` and
+`chooseReplacement()` helpers carry consumer-configured anti-thrash bounds
+for callers that choose to consult them.
 
 ## A refused login (407) fails that request, nothing else
 
@@ -134,16 +135,16 @@ known to serve.
    destroy the handle completely — close, state dropped —
    before anything opens its replacement; the latest connection is the
    only one that exists.
-4. **Rotation is immediate and measured.** It happens on the first shed
+4. **Rotation is immediate and measured.** It happens on a confirmed shed
    signal (two straight transport deaths, or an empty-answer wave you
-   report): the handle is destroyed and the next request mints on the
-   landing exit. `rotation_dwell_seconds` paces rotations so a shedding
-   fleet cannot spin mints; it never delays a request. Which exit a mint
-   lands on is consumer policy (`candidatePaths()`, `excludedServerIds()`,
-   `pickExit()`). The default walk is built in: candidates come from the
-   configured paths or, when none are configured, from the provider
-   catalogue; a persisted cursor rotates forwards past noted exits until
-   one serves, and shed notes expire on their own.
+   report): the old handle is unset, set to null and destroyed, and the next
+   request mints on the landing exit. `rotation_dwell_seconds` defaults to 0;
+   a positive value optionally paces rotations and never delays a request.
+   Which exit a mint lands on is consumer policy (`candidatePaths()`,
+   `excludedServerIds()`, `pickExit()`). The default walk is built in:
+   candidates come from the configured paths or, when none are configured,
+   from the provider catalogue; a persisted cursor rotates forwards through
+   candidates, and shed notes never suppress the walk.
 
 ## Observability
 
@@ -203,7 +204,7 @@ composer test          # or: php tests/run.php
 
 The suite uses an in-memory transport and a temporary state directory: no
 network, no VPN, no credentials. It covers one-handle reuse,
-destroy-before-mint, unconditional rotation mints, rotation dwell, the
+destroy-before-mint, unconditional rotation mints, opt-in rotation dwell, the
 retry ladder, and a real client/server roundtrip over a unix socket.
 
 ## When not to use this

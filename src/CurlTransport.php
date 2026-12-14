@@ -16,6 +16,9 @@ final class CurlTransport implements Transport
     /** @var \CurlHandle|null */
     private $handle = null;
 
+    /** Number of live curl handles across all transports in this process. */
+    private static int $liveHandles = 0;
+
     private ?ExitPath $exit = null;
 
     private int $opened = 0;
@@ -30,11 +33,17 @@ final class CurlTransport implements Transport
     public function open(ExitPath $exit): void
     {
         $this->close();
+        if (self::$liveHandles > 0) {
+            throw new TransportException(
+                'single-handle invariant: another curl handle is still live'
+            );
+        }
         $handle = curl_init();
         if ($handle === false) {
             throw new TransportException('curl_init failed');
         }
         $this->handle = $handle;
+        self::$liveHandles++;
         $this->exit = $exit;
         $this->opened++;
 
@@ -79,11 +88,42 @@ final class CurlTransport implements Transport
 
     public function close(): void
     {
-        if ($this->handle instanceof \CurlHandle) {
-            curl_close($this->handle);
-        }
+        $handle = $this->handle;
+        unset($this->handle);
         $this->handle = null;
         $this->exit = null;
+        if ($handle instanceof \CurlHandle) {
+            curl_close($handle);
+            self::$liveHandles = max(0, self::$liveHandles - 1);
+        }
+        unset($handle);
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+
+    public static function liveHandles(): int
+    {
+        return self::$liveHandles;
+    }
+
+    /** Register one short-lived handle owned outside a CurlTransport. */
+    public static function acquireTransientHandle(): void
+    {
+        if (self::$liveHandles > 0) {
+            throw new TransportException(
+                'single-handle invariant: another curl handle is still live'
+            );
+        }
+        self::$liveHandles++;
+    }
+
+    /** Release the transient handle slot after close and unset. */
+    public static function releaseTransientHandle(): void
+    {
+        self::$liveHandles = max(0, self::$liveHandles - 1);
     }
 
     public function isOpen(): bool

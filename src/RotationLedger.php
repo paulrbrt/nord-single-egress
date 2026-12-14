@@ -5,27 +5,27 @@ declare(strict_types=1);
 namespace NordSingleEgress;
 
 /**
- * The rotation state machine for egress exits, with the anti-thrash rules and
- * a persisted, cross-process record.
+ * An optional persisted, cross-process record of what each egress exit did.
  *
- * Why a ledger and not a counter: an exit is rotated out for a REASON (the
- * provider shed it, the tunnel died), and the same exit must not be rotated
- * back in a minute later, nor may two processes both decide to rotate. The
- * ledger keeps one row per exit (state, evidence) plus a rotation
- * ring so the fleet's session budget is bounded no matter how many workers
- * call it. Nothing in here rests, cools or penalises on a timer: an exit
+ * The ledger keeps one row per exit (state, evidence, score), plus a rotation
+ * log and per-exit claim helpers for callers that want them. `Manager` never
+ * consults it and it never paces a mint: the one handle rotates immediately
+ * on evidence. Nothing in here rests, cools or penalises on a timer: an exit
  * is held out only on evidence and returns only on evidence.
  *
- * The rules encoded here are the measured ones:
+ * The state rules encoded here are the measured ones:
  * - a shed is a property of the EXIT, not of the tunnel: the exit is held;
  * - a credential refusal (407) changes NO state anywhere: it fails the
  *   request that hit it, and that is all. Rotating a refused credential
  *   across more hosts only spends more logins; resting it manufactures
  *   an outage out of a one-request failure;
- * - rotations per hour are hard-refused past the bound and the distinct
- *   servers touched per hour are bounded, because the provider meters
- *   authenticated sessions per credential;
- * - an exit returns only on evidence (a successful probe), never on a timer.
+ * - an exit returns only on evidence (a successful probe or good reads),
+ *   never on a timer.
+ *
+ * `rotationCandidate()` and `chooseReplacement()` are optional consumer
+ * helpers with their own constructor-configured anti-thrash bounds
+ * (`dwellS`, `rotationGapS`, `hardPerHour`, `distinctPerHour`); nothing in
+ * the mint path calls them, and the provider enforces its own account limits.
  *
  * This class knows nothing about any application: outcomes come in as
  * ok|shed|transport|auth and the caller decides what each means.

@@ -126,6 +126,8 @@ check('a config without a budget gets the documented baseline',
     (string)$baseline->requestTimeoutSeconds);
 check('the baseline is 60 s', Config::DEFAULT_REQUEST_TIMEOUT_S === 60.0);
 check('the dwell default', $baseline->rotationDwellSeconds === 0);
+$ctorBaseline = new Config([path('a1')], tmp_dir(), tmp_dir() . '/s.sock');
+check('the Config constructor dwell default is 0', $ctorBaseline->rotationDwellSeconds === 0);
 $defaultManager = new Manager(
     Config::fromArray([
         'state_dir' => tmp_dir(),
@@ -596,6 +598,46 @@ check('the verified address pins the exit host',
 $transport->close();
 fclose($listener);
 
+
+echo "transport: one handle ever, released before mint\n";
+$handleProp = new ReflectionProperty(CurlTransport::class, 'handle');
+$handleProp->setAccessible(true);
+$single = new CurlTransport(1.0, 1.0);
+$single->open(new ExitPath('h1', 'test', '127.0.0.1', 8080, 'u', 'p'));
+$firstHandle = $handleProp->getValue($single);
+$firstWeak = WeakReference::create($firstHandle);
+unset($firstHandle);
+check('transport: exactly one live handle after open',
+    CurlTransport::liveHandles() === 1 && $firstWeak->get() instanceof CurlHandle);
+$second = new CurlTransport(1.0, 1.0);
+$blockedSecond = false;
+try {
+    $second->open(new ExitPath('h2', 'test', '127.0.0.1', 8080, 'u', 'p'));
+} catch (TransportException $e) {
+    $blockedSecond = str_contains($e->getMessage(), 'single-handle');
+}
+check('transport: a second live handle is refused',
+    $blockedSecond && CurlTransport::liveHandles() === 1);
+$single->close();
+gc_collect_cycles();
+check('transport: close unsets and nulls the handle and releases it',
+    $handleProp->getValue($single) === null
+    && $firstWeak->get() === null
+    && CurlTransport::liveHandles() === 0);
+$second->open(new ExitPath('h2', 'test', '127.0.0.1', 8080, 'u', 'p'));
+check('transport: a replacement mints only after the old handle is gone',
+    $handleProp->getValue($second) instanceof CurlHandle
+    && $firstWeak->get() === null
+    && CurlTransport::liveHandles() === 1);
+$catalogBlocked = new ServerCatalog('http://127.0.0.1:1/servers', '', 3600, [], null, 1.0);
+$catalogBlockedRows = $catalogBlocked->servers();
+check('transport: a catalog fetch takes the same single-handle slot',
+    $catalogBlockedRows['rows'] === []
+    && ($catalogBlockedRows['stale'] ?? false) === true
+    && CurlTransport::liveHandles() === 1);
+$second->close();
+check('transport: close returns the live count to zero',
+    CurlTransport::liveHandles() === 0);
 
 echo "server: one owner per socket\n";
 $stateDir = tmp_dir();
