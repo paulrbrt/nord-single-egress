@@ -160,6 +160,13 @@ class Manager
                 return $response;
             } catch (TransportException $e) {
                 $last = $e;
+                // A refused login (407 / SOCKS5 auth rejection) is the
+                // credential speaking, not a dead exit: fail this request
+                // only, count no strike, rotate nothing. Hammering the
+                // throttled credential across exits prolongs the throttle.
+                if (self::isAuthRefusal($e->getMessage())) {
+                    throw $e;
+                }
                 if ($this->live !== null) {
                     $this->live['strikes']++;
                     if ($this->live['strikes'] >= 2) {
@@ -492,6 +499,17 @@ class Manager
             $pass,
             'https',
         ), $picked);
+    }
+
+    /** True when the transport error is a proxy login refusal. */
+    private static function isAuthRefusal(string $message): bool
+    {
+        if (preg_match('/\b407\b/', $message) === 1) {
+            return true;
+        }
+        $lower = strtolower($message);
+        return str_contains($lower, 'socks5')
+            && (str_contains($lower, 'reject') || str_contains($lower, 'auth'));
     }
 
     private function walkStatePath(): string
