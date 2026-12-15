@@ -74,6 +74,16 @@ class Manager
     /** Hard cap on the noted-exit cache, evicting the oldest first. */
     public const WALK_CACHE_MAX = 128;
 
+    /**
+     * Smallest deadline remainder worth a fresh mint. A new tunnel needs
+     * CONNECT + TLS to the proxy and TLS to the origin before any byte of
+     * the request moves; minting into a sub-second slice guarantees a
+     * timeout, destroys the handle, and burns another login on the next
+     * attempt. Measured: churned mints at tiny slices throttled every
+     * CONNECT on the account. Reusing the live transport is unaffected.
+     */
+    private const MIN_MINT_SLICE_S = 2.5;
+
     private int $rotations = 0;
 
     /** Persisted walk position: index of the next candidate to try. */
@@ -154,6 +164,21 @@ class Manager
         $attempt = 0;
         while (true) {
             $attempt++;
+            // Never mint into a slice too small to connect in: the attempt
+            // would time out, destroy the handle and spend another login,
+            // and mint churn at tiny slices throttles CONNECTs account-wide
+            // (measured live). A live transport is reused regardless; only
+            // a fresh mint is refused, and only once this call has already
+            // tried (the first attempt always mints).
+            if ($attempt > 1 && $deadlineEpoch !== null
+                && $deadlineEpoch - microtime(true) < self::MIN_MINT_SLICE_S) {
+                $wouldMint = $this->live === null
+                    || !$this->live['transport']->isOpen()
+                    || $this->retiring !== null;
+                if ($wouldMint) {
+                    break;
+                }
+            }
             try {
                 $transport = $this->ensureTransport();
             } catch (TransportException $e) {

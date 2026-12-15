@@ -488,6 +488,29 @@ check('ten refused mints do not end a request with deadline budget left',
     $budgetResponse->status === 200 && count($budgetTransports) === 11,
     'transports=' . count($budgetTransports));
 
+// No mint into a slice too small to connect in: with a 1s deadline left a
+// dead exit is tried on its first mint only, never re-minted per attempt.
+$floorDir = tmp_dir();
+$floorTransports = [];
+$floorManager = new Manager(
+    config([path('a1')], $floorDir, ['dwell' => 0]),
+    static function () use (&$floorTransports): FakeTransport {
+        $t = new FakeTransport();
+        $t->failures = 99;
+        $floorTransports[] = $t;
+        return $t;
+    },
+);
+$floorThrew = false;
+try {
+    $floorManager->request('origin-a', 'GET', 'https://example.test/floor', [], null, 10.0, [], microtime(true) + 1.0);
+} catch (\NordSingleEgress\TransportException) {
+    $floorThrew = true;
+}
+check('a sub-slice deadline mints once, never churns logins',
+    $floorThrew && count($floorTransports) === 1,
+    'transports=' . count($floorTransports));
+
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).
 $deadDir = tmp_dir();
