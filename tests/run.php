@@ -438,6 +438,24 @@ check('a dead tunnel is replaced and the call recovers', $recovered->status === 
 check('the dead tunnel was replaced', count($transports) === 2, (string)count($transports));
 check('a death never leaves two handles open', FakeTransport::$maxLive === 1,
     (string)FakeTransport::$maxLive);
+// Two straight deaths record pressure on the failed exit (two-exit manager,
+// so the recovery mint lands elsewhere and does not clear it).
+$pressureDeathDir = tmp_dir();
+$pressureDeathTransports = [];
+$managerPressureDeath = new Manager(
+    config([path('a1'), path('a2')], $pressureDeathDir, ['dwell' => 0, 'pin' => 'a1']),
+    static function () use (&$pressureDeathTransports): FakeTransport {
+        $t = new FakeTransport();
+        $pressureDeathTransports[] = $t;
+        return $t;
+    },
+);
+$managerPressureDeath->request('origin-a', 'GET', 'https://example.test/warm');
+$pressureDeathTransports[0]->failures = 2;
+$managerPressureDeath->request('origin-a', 'GET', 'https://example.test/recovered');
+check('two straight deaths record pressure on the failed exit',
+    ($managerPressureDeath->stats()['pressure']['a1']['pressure'] ?? 0) >= 1,
+    json_encode($managerPressureDeath->stats()['pressure']));
 
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).

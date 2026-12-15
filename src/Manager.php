@@ -186,7 +186,15 @@ class Manager
                 if ($this->live !== null && $this->live['transport'] === $transport) {
                     $this->live['strikes']++;
                     if ($authRefusal || $this->live['strikes'] >= 2) {
-                        $this->noteExitShed($this->live['path']->id);
+                        // Record pressure on the exit that just failed, so
+                        // pickExit passes it over for the next mint instead
+                        // of re-preferring it (a mint that fails to open
+                        // clears pressure again in ensureTransport).
+                        $failedExit = $this->live['path']->id;
+                        $prow = $this->exitPressure[$failedExit] ?? ['pressure' => 0];
+                        $prow['pressure']++;
+                        $this->exitPressure[$failedExit] = $prow;
+                        $this->noteExitShed($failedExit);
                         $this->destroyLive();
                         $this->rotate('transport failure');
                     }
