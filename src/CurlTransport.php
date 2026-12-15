@@ -80,7 +80,11 @@ final class CurlTransport implements Transport
     {
         if ($this->yieldCallback !== null) {
             ($this->yieldCallback)();
+            return;
         }
+        // No scheduler to yield to: a short sleep keeps a drain wait from
+        // busy-spinning while in-flight transfers finish.
+        usleep(1000);
     }
 
     /** Transfers in flight on this multi right now. */

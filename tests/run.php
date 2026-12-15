@@ -228,6 +228,8 @@ check('exactly one handle is open',
     count(array_filter($ohTransports, static fn (FakeTransport $t): bool => $t->isOpen())) === 1);
 $ohManager->reportPressure('origin-a', 'empty');
 check('pressure destroys the handle completely', $ohTransports[0]->isOpen() === false);
+$ohManager->drain();
+check('drain after a completed destroy is a no-op', $ohManager->stats()['warm_count'] === 0);
 $ohManager->request('origin-a', 'GET', 'https://example.test/o4');
 check('the replacement mints only after the destroy', count($ohTransports) === 2
     && $ohTransports[0]->isOpen() === false && $ohTransports[1]->isOpen() === true);

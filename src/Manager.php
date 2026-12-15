@@ -467,6 +467,19 @@ class Manager
     }
 
     /**
+     * Wait, cooperatively, until a retiring transport has fully drained
+     * and closed. A caller handing the one login to another owner (a
+     * sidecar handoff) must not return while this process still holds
+     * the tunnel its in-flight transfers are finishing on: the next
+     * owner minting alongside it is the two-login shape the provider
+     * refuses. Safe to call when nothing is retiring.
+     */
+    public function drain(): void
+    {
+        $this->drainRetiring();
+    }
+
+    /**
      * Record that an exit answered nothing, and rotate away from it.
      *
      * This is the caller's report, not the library's inference: a request that
