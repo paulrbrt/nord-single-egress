@@ -56,6 +56,9 @@ class Manager
      */
     private ?array $live = null;
 
+    /** A destroyed transport whose in-flight transfers have not drained yet. */
+    private ?Transport $retiring = null;
+
     /** @var array<string, true> origins the live handle has served since its mint */
     private array $servedOrigins = [];
 
@@ -163,8 +166,12 @@ class Manager
                     $curlOptions,
                 );
                 // A served request clears the strike count: only two STRAIGHT
-                // deaths may drop a healthy handle.
-                $this->live['strikes'] = 0;
+                // deaths may drop a healthy handle. Attribute the clear to
+                // the transport that served, never to a successor a
+                // co-tenant fiber has since minted.
+                if ($this->live !== null && $this->live['transport'] === $transport) {
+                    $this->live['strikes'] = 0;
+                }
                 return $response;
             } catch (TransportException $e) {
                 $last = $e;
@@ -173,7 +180,10 @@ class Manager
                 // us. Destroy the handle completely FIRST, then rotate; the
                 // next iteration mints on the next exit. This is safe for
                 // POST too because a CONNECT refusal never reached the origin.
-                if ($this->live !== null) {
+                // Only the transport that threw is struck: a failure on an
+                // already-retiring transport must never destroy the live
+                // successor a sibling fiber minted in the meantime.
+                if ($this->live !== null && $this->live['transport'] === $transport) {
                     $this->live['strikes']++;
                     if ($authRefusal || $this->live['strikes'] >= 2) {
                         $this->noteExitShed($this->live['path']->id);
@@ -197,11 +207,47 @@ class Manager
      * replacement is opened — close, state dropped — so at no instant do
      * two provider connections exist in this process.
      */
+    /** In-flight transfers on a transport, 0 for transports that do not report it. */
+    private static function transportInFlight(Transport $transport): int
+    {
+        return method_exists($transport, 'inFlightRequests')
+            ? max(0, (int)$transport->inFlightRequests())
+            : 0;
+    }
+
+    /**
+     * Wait, cooperatively, for a retiring transport to drain. The retired
+     * multi stays open until its last co-tenant transfer finishes (the one
+     * tunnel invariant forbids a second mint alongside it); yielding here
+     * is what lets those fibers run to completion instead of being closed
+     * underneath. A transport with no transfers left is released at once.
+     */
+    private function drainRetiring(): void
+    {
+        while ($this->retiring !== null) {
+            $transport = $this->retiring;
+            if (self::transportInFlight($transport) === 0) {
+                if ($transport->isOpen()) {
+                    try { $transport->close(); } catch (\Throwable) {}
+                }
+                $this->retiring = null;
+                break;
+            }
+            if (method_exists($transport, 'yieldNow')) {
+                $transport->yieldNow();
+            } else {
+                usleep(1000);
+            }
+        }
+    }
+
     private function ensureTransport(): Transport
     {
+        $this->drainRetiring();
         if ($this->live !== null) {
             if (!$this->live['transport']->isOpen()) {
                 $this->destroyLive();
+                $this->drainRetiring();
             } else {
                 return $this->live['transport'];
             }
@@ -254,15 +300,23 @@ class Manager
             return;
         }
         // Drop state BEFORE any I/O: if close() throws, the handle must
-        // not stay live.
+        // not stay live. A transport with transfers still in flight is
+        // retiring, not live: close() defers its actual teardown until
+        // the last co-tenant finishes, and the next mint waits in
+        // drainRetiring() rather than killing those transfers.
         $row = $this->live;
         $this->live = null;
         $this->servedOrigins = [];
         $this->lastOrigin = null;
+        $this->retiring = $row['transport'];
         try {
             $row['transport']->close();
         } catch (\Throwable) {
             // A close that throws is still a destroyed handle for our purposes.
+        }
+        if (self::transportInFlight($row['transport']) === 0
+            && !$row['transport']->isOpen()) {
+            $this->retiring = null;
         }
     }
 

@@ -22,7 +22,9 @@ namespace NordSingleEgress;
  * destroyed only by close(). Concurrent requests from cooperative fibers
  * therefore overlap as HTTP/2 streams on the one connection whenever the
  * origin speaks HTTP/2, and otherwise still interleave without any fiber
- * freezing the loop inside a transfer.
+ * freezing the loop inside a transfer. Rotation closes the multi only
+ * after every in-flight transfer on it has finished, so one fiber's shed
+ * never kills a co-tenant's transfer underneath it.
  */
 final class CurlTransport implements Transport
 {
@@ -39,8 +41,17 @@ final class CurlTransport implements Transport
 
     private int $opened = 0;
 
-    /** Bumped by close(): a poll loop that observes a change aborts. */
+    /** Bumped by the actual close: a poll loop that observes a change aborts. */
     private int $generation = 0;
+
+    /** Transfers currently riding this multi, across cooperative fibers. */
+    private int $inFlight = 0;
+
+    /** close() was requested while transfers are still in flight. */
+    private bool $closePending = false;
+
+    /** @var array<int, int> easy-handle id => curl result code, drained from the multi queue */
+    private array $completed = [];
 
     /** @var null|callable(): void */
     private $yieldCallback = null;
@@ -62,6 +73,26 @@ final class CurlTransport implements Transport
     public function setYieldCallback(?callable $callback): void
     {
         $this->yieldCallback = $callback === null ? null : \Closure::fromCallable($callback);
+    }
+
+    /** Invoke the installed yield callback once (the manager's drain wait). */
+    public function yieldNow(): void
+    {
+        if ($this->yieldCallback !== null) {
+            ($this->yieldCallback)();
+        }
+    }
+
+    /** Transfers in flight on this multi right now. */
+    public function inFlightRequests(): int
+    {
+        return $this->inFlight;
+    }
+
+    /** True once close() has been requested but in-flight transfers remain. */
+    public function isClosing(): bool
+    {
+        return $this->closePending;
     }
 
     public function open(ExitPath $exit): void
@@ -123,7 +154,21 @@ final class CurlTransport implements Transport
 
     public function close(): void
     {
+        if ($this->inFlight > 0) {
+            // Co-tenant fibers are suspended inside transfers on this
+            // multi. Closing now would abort them mid-read; the last
+            // finishing transfer performs the actual close.
+            $this->closePending = true;
+            return;
+        }
+        $this->closeNow();
+    }
+
+    private function closeNow(): void
+    {
         $this->generation++;
+        $this->closePending = false;
+        $this->completed = [];
         $multi = $this->multi;
         $this->multi = null;
         $this->baseOptions = [];
@@ -187,6 +232,9 @@ final class CurlTransport implements Transport
         if (!$this->multi instanceof \CurlMultiHandle) {
             throw new TransportException('transport is not open');
         }
+        if ($this->closePending) {
+            throw new TransportException('transport is closing');
+        }
         // No budget passed means "the baseline", not "no limit": a silent
         // unlimited read is the one default a transport must never have.
         // A non-positive timeout makes curl wait FOREVER (0 = no limit), and a
@@ -209,6 +257,7 @@ final class CurlTransport implements Transport
         if ($handle === false) {
             throw new TransportException('curl_init failed');
         }
+        $ownId = spl_object_id($handle);
 
         $options = $this->baseOptions;
         $options[CURLOPT_URL] = $url;
@@ -264,15 +313,30 @@ final class CurlTransport implements Transport
         }
 
         curl_multi_add_handle($multi, $handle);
+        $this->inFlight++;
         try {
             $active = 0;
             $mrc = CURLM_OK;
             do {
-                if ($this->generation !== $generation || !$this->multi instanceof \CurlMultiHandle) {
+                if ($this->generation !== $generation || $this->multi !== $multi) {
                     throw new TransportException('transport closed during request');
                 }
                 $mrc = curl_multi_exec($multi, $active);
                 if ($mrc !== CURLM_OK) {
+                    break;
+                }
+                // Drain every completion message into the shared map,
+                // matched by handle: with co-tenant fibers on one multi,
+                // the message for this handle may be read by another
+                // fiber's loop, and attributing the first message read to
+                // this request scrambles errno across transfers.
+                while (($info = curl_multi_info_read($multi)) !== false) {
+                    $doneHandle = $info['handle'] ?? null;
+                    if ($doneHandle instanceof \CurlHandle && isset($info['result'])) {
+                        $this->completed[spl_object_id($doneHandle)] = (int)$info['result'];
+                    }
+                }
+                if (isset($this->completed[$ownId]) || $active === 0) {
                     break;
                 }
                 if ($active > 0) {
@@ -281,30 +345,38 @@ final class CurlTransport implements Transport
                         ($this->yieldCallback)();
                     }
                 }
-            } while ($active > 0 && microtime(true) - $started < $timeoutSeconds + 5.0);
+            } while (microtime(true) - $started < $timeoutSeconds + 5.0);
 
             $errno = 0;
             $error = '';
             if ($mrc === CURLM_OK) {
-                $info = curl_multi_info_read($multi);
-                if (is_array($info) && isset($info['result'])) {
-                    $errno = (int)$info['result'];
-                }
-                $error = curl_error($handle);
-                if ($errno === 0 && $active > 0) {
+                if (isset($this->completed[$ownId])) {
+                    $errno = (int)$this->completed[$ownId];
+                } else {
                     $errno = 28;
                     $error = 'operation timed out';
+                }
+                if ($errno !== 0) {
+                    $handleError = curl_error($handle);
+                    if ($handleError !== '') {
+                        $error = $handleError;
+                    }
                 }
             } else {
                 $errno = 28;
                 $error = 'curl_multi_exec failed (' . $mrc . ')';
             }
         } finally {
-            if ($this->multi instanceof \CurlMultiHandle) {
+            unset($this->completed[$ownId]);
+            if ($multi instanceof \CurlMultiHandle) {
                 curl_multi_remove_handle($multi, $handle);
             }
             curl_close($handle);
             unset($handle);
+            $this->inFlight--;
+            if ($this->closePending && $this->inFlight <= 0) {
+                $this->closeNow();
+            }
         }
 
         if ($errno !== 0) {

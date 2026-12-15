@@ -602,6 +602,58 @@ $transport->setYieldCallback(static function () use (&$yields): void {
 captured_request($listener, $transport, 'GET', 'http://origin.test/slow', null);
 check('the poll loop yields while a transfer waits', $yields > 0, (string)$yields);
 $transport->setYieldCallback(null);
+
+// Deferred close: two fibers in flight on the one multi; a sibling
+// rotation (close) must not abort either transfer. The multi closes only
+// after the last in-flight request finishes.
+$transport->setYieldCallback(static function (): void {
+    \Fiber::suspend();
+});
+$respA = null;
+$respB = null;
+$fiberA = new \Fiber(static function () use ($transport, &$respA): void {
+    $respA = $transport->request('GET', 'http://origin.test/deferred-a', [], null, 2.0);
+});
+$fiberB = new \Fiber(static function () use ($transport, &$respB): void {
+    $respB = $transport->request('GET', 'http://origin.test/deferred-b', [], null, 2.0);
+});
+$fiberA->start();
+$fiberB->start();
+check('deferred close: both fibers are in flight on the one multi',
+    $transport->inFlightRequests() === 2, (string)$transport->inFlightRequests());
+$transport->close();
+check('deferred close: close waits for in-flight transfers',
+    $transport->isClosing() && $transport->isOpen() && CurlTransport::liveHandles() === 1);
+stream_set_blocking($listener, false);
+$guard = 0;
+while ((!$fiberA->isTerminated() || !$fiberB->isTerminated()) && $guard++ < 300) {
+    $conn = @stream_socket_accept($listener, 0.0);
+    if ($conn !== false) {
+        stream_set_timeout($conn, 0, 200000);
+        $raw = '';
+        while (!str_contains($raw, "\r\n\r\n")
+            && ($chunk = fread($conn, 8192)) !== false && $chunk !== '') {
+            $raw .= $chunk;
+        }
+        fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        fclose($conn);
+    }
+    if (!$fiberA->isTerminated()) {
+        $fiberA->resume();
+    }
+    if (!$fiberB->isTerminated()) {
+        $fiberB->resume();
+    }
+}
+stream_set_blocking($listener, true);
+check('deferred close: co-tenant transfers complete untouched',
+    $fiberA->isTerminated() && $fiberB->isTerminated()
+    && ($respA?->body ?? '') === 'ok' && ($respB?->body ?? '') === 'ok',
+    'guard=' . $guard);
+check('deferred close: the multi closes after the last transfer drains',
+    !$transport->isOpen() && CurlTransport::liveHandles() === 0
+    && $transport->inFlightRequests() === 0);
+$transport->setYieldCallback(null);
 $transport->close();
 fclose($listener);
 
