@@ -5,29 +5,63 @@ declare(strict_types=1);
 namespace NordSingleEgress;
 
 /**
- * curl-backed transport: one reusable handle, one proxy tunnel.
+ * curl-backed transport: one persistent multi handle, one proxy tunnel.
  *
- * The handle is kept between requests so the TCP/TLS connection to the exit is
- * reused (keep-alive). That is the whole point of the single-device shape: one
- * warmed connection serves many requests instead of every call paying a login.
+ * The multi handle is kept between requests so the TCP/TLS connection to
+ * the exit is reused (keep-alive) and, over HTTP/2, later requests open
+ * streams on that same connection. That is the whole point of the
+ * single-device shape: one warmed connection serves many requests
+ * instead of every call paying a login.
+ *
+ * A request never blocks inside one curl_exec: its easy handle rides the
+ * multi in a poll loop; between polls the transport invokes the yield
+ * callback the consumer installed (a cooperative scheduler suspends the
+ * calling fiber there), so other work runs while this transfer waits on
+ * the socket. Easy handles are created per request and closed after it;
+ * the connection — the tunnel, the one login — lives in the multi and is
+ * destroyed only by close(). Concurrent requests from cooperative fibers
+ * therefore overlap as HTTP/2 streams on the one connection whenever the
+ * origin speaks HTTP/2, and otherwise still interleave without any fiber
+ * freezing the loop inside a transfer.
  */
 final class CurlTransport implements Transport
 {
-    /** @var \CurlHandle|null */
-    private $handle = null;
+    /** @var \CurlMultiHandle|null */
+    private $multi = null;
 
-    /** Number of live curl handles across all transports in this process. */
+    /** Number of live tunnels across all transports in this process. */
     private static int $liveHandles = 0;
 
     private ?ExitPath $exit = null;
 
+    /** @var array<int, mixed> proxy/connection options applied to every easy handle */
+    private array $baseOptions = [];
+
     private int $opened = 0;
+
+    /** Bumped by close(): a poll loop that observes a change aborts. */
+    private int $generation = 0;
+
+    /** @var null|callable(): void */
+    private $yieldCallback = null;
 
     public function __construct(
         private readonly float $connectTimeoutSeconds = 15.0,
         private readonly float $defaultTimeoutSeconds = 60.0,
         private readonly string $userAgent = 'nord-single-egress/1.0',
+        private readonly float $lowSpeedBytesPerSecond = 1024.0,
+        private readonly float $lowSpeedSeconds = 15.0,
     ) {
+    }
+
+    /**
+     * Install the cooperative yield invoked between polls of an in-flight
+     * request. The callback must return promptly — it is the consumer's
+     * scheduler talking, and a slow callback stalls every transfer.
+     */
+    public function setYieldCallback(?callable $callback): void
+    {
+        $this->yieldCallback = $callback === null ? null : \Closure::fromCallable($callback);
     }
 
     public function open(ExitPath $exit): void
@@ -35,14 +69,15 @@ final class CurlTransport implements Transport
         $this->close();
         if (self::$liveHandles > 0) {
             throw new TransportException(
-                'single-handle invariant: another curl handle is still live'
+                'single-connection invariant: another tunnel is still live'
             );
         }
-        $handle = curl_init();
-        if ($handle === false) {
-            throw new TransportException('curl_init failed');
+        $multi = curl_multi_init();
+        if ($multi === false) {
+            throw new TransportException('curl_multi_init failed');
         }
-        $this->handle = $handle;
+        curl_multi_setopt($multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+        $this->multi = $multi;
         self::$liveHandles++;
         $this->exit = $exit;
         $this->opened++;
@@ -68,7 +103,7 @@ final class CurlTransport implements Transport
             $options[CURLOPT_RESOLVE] = [$exit->host . ':' . $exit->port . ':' . $exit->address];
         }
 
-        curl_setopt_array($handle, $options);
+        $this->baseOptions = $options;
     }
 
     /**
@@ -88,15 +123,15 @@ final class CurlTransport implements Transport
 
     public function close(): void
     {
-        $handle = $this->handle;
-        unset($this->handle);
-        $this->handle = null;
-        $this->exit = null;
-        if ($handle instanceof \CurlHandle) {
-            curl_close($handle);
+        $this->generation++;
+        $multi = $this->multi;
+        $this->multi = null;
+        $this->baseOptions = [];
+        if ($multi instanceof \CurlMultiHandle) {
+            curl_multi_close($multi);
             self::$liveHandles = max(0, self::$liveHandles - 1);
         }
-        unset($handle);
+        unset($multi);
     }
 
     public function __destruct()
@@ -114,7 +149,7 @@ final class CurlTransport implements Transport
     {
         if (self::$liveHandles > 0) {
             throw new TransportException(
-                'single-handle invariant: another curl handle is still live'
+                'single-connection invariant: another tunnel is still live'
             );
         }
         self::$liveHandles++;
@@ -128,7 +163,7 @@ final class CurlTransport implements Transport
 
     public function isOpen(): bool
     {
-        return $this->handle instanceof \CurlHandle;
+        return $this->multi instanceof \CurlMultiHandle;
     }
 
     public function currentExit(): ?ExitPath
@@ -149,7 +184,7 @@ final class CurlTransport implements Transport
         ?float $timeoutSeconds = null,
         array $curlOptions = [],
     ): Response {
-        if (!$this->handle instanceof \CurlHandle) {
+        if (!$this->multi instanceof \CurlMultiHandle) {
             throw new TransportException('transport is not open');
         }
         // No budget passed means "the baseline", not "no limit": a silent
@@ -162,29 +197,36 @@ final class CurlTransport implements Transport
             $timeoutSeconds = $this->defaultTimeoutSeconds;
         }
 
-        $handle = $this->handle;
+        $generation = $this->generation;
+        $multi = $this->multi;
         $responseHeaders = [];
         $seenHeaders = [];
         $status = 0;
         $started = microtime(true);
+        $buffer = '';
 
-        curl_setopt_array($handle, [
-            CURLOPT_URL => $url,
-            CURLOPT_CUSTOMREQUEST => strtoupper($method),
-            CURLOPT_HTTPHEADER => $this->formatHeaders($headers),
-            CURLOPT_TIMEOUT_MS => (int)round($timeoutSeconds * 1000),
-            CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$buffer): int {
-                $buffer .= $chunk;
-                return strlen($chunk);
-            },
-            CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$responseHeaders, &$status): int {
-                $trimmed = trim($line);
-                if (preg_match('#^HTTP/\S+\s+(\d{3})#', $trimmed, $m) === 1) {
-                    $status = (int)$m[1];
-                    $responseHeaders = [];
-                } elseif (str_contains($trimmed, ':')) {
-                    [$name, $value] = explode(':', $trimmed, 2);
-                    // Duplicate headers are normal (three Set-Cookie lines are one
+        $handle = curl_init();
+        if ($handle === false) {
+            throw new TransportException('curl_init failed');
+        }
+
+        $options = $this->baseOptions;
+        $options[CURLOPT_URL] = $url;
+        $options[CURLOPT_CUSTOMREQUEST] = strtoupper($method);
+        $options[CURLOPT_HTTPHEADER] = $this->formatHeaders($headers);
+        $options[CURLOPT_TIMEOUT_MS] = (int)round($timeoutSeconds * 1000);
+        $options[CURLOPT_WRITEFUNCTION] = static function ($ch, string $chunk) use (&$buffer): int {
+            $buffer .= $chunk;
+            return strlen($chunk);
+        };
+        $options[CURLOPT_HEADERFUNCTION] = static function ($ch, string $line) use (&$responseHeaders, &$status, &$seenHeaders): int {
+            $trimmed = trim($line);
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#', $trimmed, $m) === 1) {
+                $status = (int)$m[1];
+                $responseHeaders = [];
+            } elseif (str_contains($trimmed, ':')) {
+                [$name, $value] = explode(':', $trimmed, 2);
+                // Duplicate headers are normal (three Set-Cookie lines are one
             // response). Collapsing them silently drops session cookies, so
             // repeated names are joined; Set-Cookie keeps every value.
             $name = trim($name);
@@ -198,32 +240,78 @@ final class CurlTransport implements Transport
                 $seenHeaders[$key] = $name;
                 $responseHeaders[$name] = $value;
             }
-                }
-                return strlen($line);
-            },
-        ]);
+            }
+            return strlen($line);
+        };
+        if ($this->lowSpeedBytesPerSecond > 0.0 && $this->lowSpeedSeconds > 0.0) {
+            $options[CURLOPT_LOW_SPEED_LIMIT] = (int)round($this->lowSpeedBytesPerSecond);
+            $options[CURLOPT_LOW_SPEED_TIME] = (int)round($this->lowSpeedSeconds);
+        }
+        curl_setopt_array($handle, $options);
 
-        // The handle is reused, and curl keeps the previous request's body
-        // until it is told otherwise: a GET after a POST would carry the old
-        // payload. Set the option on every request, null meaning "no body",
-        // and leave POST mode so no empty Content-Length header is sent either.
+        // The easy handle is created per request, so no previous request's
+        // body can leak into this one: set the body (null meaning "no body")
+        // and leave POST mode so no empty Content-Length header is sent.
         curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
         if ($body === null) {
             curl_setopt($handle, CURLOPT_POST, false);
         }
         // Per-request transport options (TLS fingerprint / protocol
-        // constraints) are applied on the one handle immediately before the
-        // request; they never open another handle or connection.
+        // constraints) are applied on the easy handle immediately before the
+        // request; they never open another connection.
         if ($curlOptions !== []) {
             curl_setopt_array($handle, $curlOptions);
         }
 
-        $buffer = '';
-        $ok = curl_exec($handle);
-        if ($ok === false) {
-            $error = curl_error($handle) ?: 'unknown curl error';
-            $errno = curl_errno($handle);
-            throw new TransportException("transport failure ({$errno}): {$error}", $errno);
+        curl_multi_add_handle($multi, $handle);
+        try {
+            $active = 0;
+            $mrc = CURLM_OK;
+            do {
+                if ($this->generation !== $generation || !$this->multi instanceof \CurlMultiHandle) {
+                    throw new TransportException('transport closed during request');
+                }
+                $mrc = curl_multi_exec($multi, $active);
+                if ($mrc !== CURLM_OK) {
+                    break;
+                }
+                if ($active > 0) {
+                    curl_multi_select($multi, 0.005);
+                    if ($this->yieldCallback !== null) {
+                        ($this->yieldCallback)();
+                    }
+                }
+            } while ($active > 0 && microtime(true) - $started < $timeoutSeconds + 5.0);
+
+            $errno = 0;
+            $error = '';
+            if ($mrc === CURLM_OK) {
+                $info = curl_multi_info_read($multi);
+                if (is_array($info) && isset($info['result'])) {
+                    $errno = (int)$info['result'];
+                }
+                $error = curl_error($handle);
+                if ($errno === 0 && $active > 0) {
+                    $errno = 28;
+                    $error = 'operation timed out';
+                }
+            } else {
+                $errno = 28;
+                $error = 'curl_multi_exec failed (' . $mrc . ')';
+            }
+        } finally {
+            if ($this->multi instanceof \CurlMultiHandle) {
+                curl_multi_remove_handle($multi, $handle);
+            }
+            curl_close($handle);
+            unset($handle);
+        }
+
+        if ($errno !== 0) {
+            throw new TransportException(
+                "transport failure ({$errno}): " . ($error !== '' ? $error : 'unknown curl error'),
+                $errno,
+            );
         }
 
         return new Response($status, $responseHeaders, $buffer, microtime(true) - $started);

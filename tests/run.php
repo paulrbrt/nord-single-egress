@@ -595,38 +595,45 @@ $transport->open(new ExitPath('pinned', 'test', 'pinned.invalid', (int)$listener
 $pinned = captured_request($listener, $transport, 'GET', 'http://origin.test/pinned', null);
 check('the verified address pins the exit host',
     str_contains($pinned, 'GET http://origin.test/pinned'), $pinned);
+$yields = 0;
+$transport->setYieldCallback(static function () use (&$yields): void {
+    $yields++;
+});
+captured_request($listener, $transport, 'GET', 'http://origin.test/slow', null);
+check('the poll loop yields while a transfer waits', $yields > 0, (string)$yields);
+$transport->setYieldCallback(null);
 $transport->close();
 fclose($listener);
 
 
-echo "transport: one handle ever, released before mint\n";
-$handleProp = new ReflectionProperty(CurlTransport::class, 'handle');
-$handleProp->setAccessible(true);
+echo "transport: one tunnel ever, released before mint\n";
+$multiProp = new ReflectionProperty(CurlTransport::class, 'multi');
+$multiProp->setAccessible(true);
 $single = new CurlTransport(1.0, 1.0);
 $single->open(new ExitPath('h1', 'test', '127.0.0.1', 8080, 'u', 'p'));
-$firstHandle = $handleProp->getValue($single);
-$firstWeak = WeakReference::create($firstHandle);
-unset($firstHandle);
-check('transport: exactly one live handle after open',
-    CurlTransport::liveHandles() === 1 && $firstWeak->get() instanceof CurlHandle);
+$firstMulti = $multiProp->getValue($single);
+$firstWeak = WeakReference::create($firstMulti);
+unset($firstMulti);
+check('transport: exactly one live tunnel after open',
+    CurlTransport::liveHandles() === 1 && $firstWeak->get() instanceof CurlMultiHandle);
 $second = new CurlTransport(1.0, 1.0);
 $blockedSecond = false;
 try {
     $second->open(new ExitPath('h2', 'test', '127.0.0.1', 8080, 'u', 'p'));
 } catch (TransportException $e) {
-    $blockedSecond = str_contains($e->getMessage(), 'single-handle');
+    $blockedSecond = str_contains($e->getMessage(), 'single-connection');
 }
-check('transport: a second live handle is refused',
+check('transport: a second live tunnel is refused',
     $blockedSecond && CurlTransport::liveHandles() === 1);
 $single->close();
 gc_collect_cycles();
-check('transport: close unsets and nulls the handle and releases it',
-    $handleProp->getValue($single) === null
+check('transport: close unsets and nulls the multi and releases it',
+    $multiProp->getValue($single) === null
     && $firstWeak->get() === null
     && CurlTransport::liveHandles() === 0);
 $second->open(new ExitPath('h2', 'test', '127.0.0.1', 8080, 'u', 'p'));
-check('transport: a replacement mints only after the old handle is gone',
-    $handleProp->getValue($second) instanceof CurlHandle
+check('transport: a replacement mints only after the old tunnel is gone',
+    $multiProp->getValue($second) instanceof CurlMultiHandle
     && $firstWeak->get() === null
     && CurlTransport::liveHandles() === 1);
 $catalogBlocked = new ServerCatalog('http://127.0.0.1:1/servers', '', 3600, [], null, 1.0);
