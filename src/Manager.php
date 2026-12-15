@@ -126,6 +126,7 @@ class Manager
         ?string $body = null,
         ?float $timeoutSeconds = null,
         array $curlOptions = [],
+        ?float $deadlineEpoch = null,
     ): Response {
         // Three attempts: the first failure is treated as a blip on the live
         // handle and retried on the SAME handle (no login spent); a second
@@ -139,6 +140,17 @@ class Manager
         // safe to rotate to the next exit and try again for any method.
         $method = strtoupper($method);
         $idempotent = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true);
+        // The walk budget is the whole candidate pass (at least eight),
+        // bounded by the caller's deadline when one is carried: a request
+        // never gives up while untried exits and budget remain, and never
+        // runs past the deadline its caller is waiting out.
+        $exitBudget = max(8, count($this->candidatePaths()));
+        $canContinue = function () use (&$attempt, $exitBudget, $deadlineEpoch): bool {
+            if ($attempt >= $exitBudget) {
+                return false;
+            }
+            return $deadlineEpoch === null || microtime(true) < $deadlineEpoch;
+        };
         $attempt = 0;
         while (true) {
             $attempt++;
@@ -149,7 +161,7 @@ class Manager
                 // and the exit noted inside ensureTransport. The walk
                 // continues on the next exit; nothing reached the origin.
                 $last = $e;
-                if ($attempt < 8) {
+                if ($canContinue()) {
                     continue;
                 }
                 break;
@@ -157,12 +169,16 @@ class Manager
             $this->servedOrigins[$origin] = true;
             $this->lastOrigin = $origin;
             try {
+                $tryTimeout = $timeoutSeconds ?? $this->config->requestTimeoutSeconds;
+                if ($deadlineEpoch !== null) {
+                    $tryTimeout = min($tryTimeout, max(0.5, $deadlineEpoch - microtime(true)));
+                }
                 $response = $transport->request(
                     $method,
                     $url,
                     $headers,
                     $body,
-                    $timeoutSeconds ?? $this->config->requestTimeoutSeconds,
+                    $tryTimeout,
                     $curlOptions,
                 );
                 // A served request clears the strike count: only two STRAIGHT
@@ -199,7 +215,7 @@ class Manager
                         $this->rotate('transport failure');
                     }
                 }
-                if (($idempotent || $authRefusal) && $attempt < 8) {
+                if (($idempotent || $authRefusal) && $canContinue()) {
                     continue;
                 }
                 break;

@@ -459,6 +459,35 @@ check('two straight deaths record pressure on the failed exit',
     ($managerPressureDeath->stats()['pressure']['a1']['pressure'] ?? 0) >= 1,
     json_encode($managerPressureDeath->stats()['pressure']));
 
+// The walk budget is the whole candidate pass under a deadline, not a
+// fixed eight: ten refused mints do not end a request with budget left.
+$budgetDir = tmp_dir();
+$budgetTransports = [];
+$budgetCatalogue = [];
+for ($i = 1; $i <= 12; $i++) {
+    $budgetCatalogue[] = path('b' . $i);
+}
+$budgetManager = new Manager(
+    new Config([], $budgetDir, $budgetDir . '/egress.sock', 10.0, 0, null, 'user', 'pass'),
+    static function () use (&$budgetTransports): FakeTransport {
+        $t = new FakeTransport();
+        if (count($budgetTransports) < 10) {
+            $t->openFailures = 1;
+        }
+        $budgetTransports[] = $t;
+        return $t;
+    },
+    null,
+    static fn (): array => $budgetCatalogue,
+);
+$budgetResponse = $budgetManager->request(
+    'origin-a', 'GET', 'https://example.test/budget', [], null, 10.0, [],
+    microtime(true) + 30.0,
+);
+check('ten refused mints do not end a request with deadline budget left',
+    $budgetResponse->status === 200 && count($budgetTransports) === 11,
+    'transports=' . count($budgetTransports));
+
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).
 $deadDir = tmp_dir();
