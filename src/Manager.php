@@ -403,6 +403,20 @@ class Manager
         }
         $this->pruneWalkNotes(($this->now)());
         $start = (($this->walkCursor % $count) + $count) % $count;
+        // An exit under pressure (it shed or died for a caller already)
+        // is passed over while any unpressured candidate remains: the
+        // walk does not keep re-minting exits this process has already
+        // proven to shed. Pressure clears when an exit next opens.
+        for ($step = 0; $step < $count; $step++) {
+            $index = ($start + $step) % $count;
+            $id = $candidates[$index]->id;
+            if (!isset($this->walkNoted[$id])
+                && (int)($pressureById[$id] ?? 0) === 0) {
+                $this->walkCursor = $index + 1;
+                $this->saveWalkState();
+                return $candidates[$index];
+            }
+        }
         for ($step = 0; $step < $count; $step++) {
             $index = ($start + $step) % $count;
             if (!isset($this->walkNoted[$candidates[$index]->id])) {

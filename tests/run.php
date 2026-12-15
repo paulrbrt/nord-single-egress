@@ -549,6 +549,29 @@ check('the less-pressured exit wins the mint', end($pressureTransports)->exit?->
 check('a successful open clears the exit pressure',
     ($manager->stats()['pressure']['a1']['pressure'] ?? null) === 0);
 
+// A pressured exit is passed over while an unpressured one remains, even
+// when the walk cursor lands on it again.
+$skipDir = tmp_dir();
+$skipTransports = [];
+$skipManager = new Manager(
+    config([path('a1'), path('a2'), path('a3')], $skipDir, ['dwell' => 0, 'pin' => 'a1']),
+    static function () use (&$skipTransports): FakeTransport {
+        $t = new FakeTransport();
+        $skipTransports[] = $t;
+        return $t;
+    },
+);
+$skipManager->request('o1', 'GET', 'https://example.test/s1');
+$skipManager->reportPressure('o1', 'empty');
+$skipManager->request('o2', 'GET', 'https://example.test/s2');
+$skipManager->rotate('test');
+$skipManager->request('o3', 'GET', 'https://example.test/s3');
+$skipManager->rotate('test');
+$skipManager->request('o4', 'GET', 'https://example.test/s4');
+check('a pressured exit is skipped for an unpressured one',
+    end($skipTransports)->exit?->id === 'a2',
+    'last=' . (end($skipTransports)->exit?->id ?? ''));
+
 echo "protocol: long lines\n";
 $longStream = fopen('php://temp', 'r+');
 fwrite($longStream, str_repeat('x', 100_000) . "\n");
