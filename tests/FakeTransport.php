@@ -33,6 +33,9 @@ final class FakeTransport implements Transport
     /** @var int how many calls to fail before behaving */
     public int $failures = 0;
 
+    /** message for failed requests (default: generic fake failure) */
+    public ?string $failureMessage = null;
+
     /** @var int how many open() calls to fail before behaving */
     public int $openFailures = 0;
 
@@ -127,7 +130,7 @@ final class FakeTransport implements Transport
                 $this->open = false;
                 $this->exit = null;
             }
-            throw new TransportException('fake transport failure');
+            throw new TransportException($this->failureMessage ?? 'fake transport failure');
         }
         $this->requests[] = ['method' => $method, 'url' => $url, 'body' => $body];
         self::$counter++;

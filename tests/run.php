@@ -511,6 +511,34 @@ check('a sub-slice deadline mints once, never churns logins',
     $floorThrew && count($floorTransports) === 1,
     'transports=' . count($floorTransports));
 
+// Post-407 cooldown: a CONNECT refusal spaces the next mint instead of
+// storming logins (measured live: 9x 407 in ~70s exhausted the walk).
+$coolDir = tmp_dir();
+$coolTransports = [];
+$coolManager = new class(
+    config([path('a1'), path('a2')], $coolDir, ['dwell' => 0]),
+    static function () use (&$coolTransports): FakeTransport {
+        $t = new FakeTransport();
+        if (count($coolTransports) === 0) {
+            $t->failures = 1;
+            $t->failureMessage = 'transport failure (7): CONNECT tunnel failed, response 407';
+        }
+        $coolTransports[] = $t;
+        return $t;
+    },
+) extends Manager {
+    protected function authCooldownSeconds(): float
+    {
+        return 0.3;
+    }
+};
+$coolT0 = microtime(true);
+$coolResp = $coolManager->request('origin-a', 'GET', 'https://example.test/cool');
+$coolElapsed = microtime(true) - $coolT0;
+check('a 407 mint waits out the cooldown, then serves on one re-mint',
+    $coolResp->status === 200 && count($coolTransports) === 2 && $coolElapsed >= 0.25,
+    'transports=' . count($coolTransports) . ' elapsed=' . round($coolElapsed, 2));
+
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).
 $deadDir = tmp_dir();

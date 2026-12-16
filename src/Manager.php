@@ -59,6 +59,25 @@ class Manager
     /** A destroyed transport whose in-flight transfers have not drained yet. */
     private ?Transport $retiring = null;
 
+    /**
+     * Epoch until which fresh mints wait after a 407 CONNECT refusal.
+     * Measured live: a shed/timeout wave drove mint-after-mint CONNECTs
+     * into 407 refusals (9 in ~70s, single handle throughout) until every
+     * exit refused and calls surfaced unavailable. The cooldown spaces
+     * mints after auth refusal only; sheds and timeouts never arm it, and
+     * a successful open clears it.
+     */
+    private float $mintCooldownUntil = 0.0;
+
+    /** The most recently minted transport, for cooperative yields. */
+    private ?Transport $lastTransport = null;
+
+    /** Seconds a fresh mint waits after a 407 CONNECT refusal. */
+    protected function authCooldownSeconds(): float
+    {
+        return 20.0;
+    }
+
     /** @var array<string, true> origins the live handle has served since its mint */
     private array $servedOrigins = [];
 
@@ -179,6 +198,17 @@ class Manager
                     break;
                 }
             }
+            // Post-407 mint cooldown: wait out the refusal window before
+            // spending another login (deadline-aware; yields cooperatively
+            // so co-tenant fibers keep running on the warm tunnel).
+            if ($attempt > 1 && ($this->now)() < $this->mintCooldownUntil) {
+                $wouldMint = $this->live === null
+                    || !$this->live['transport']->isOpen()
+                    || $this->retiring !== null;
+                if ($wouldMint) {
+                    $this->waitMintCooldown($deadlineEpoch);
+                }
+            }
             try {
                 $transport = $this->ensureTransport();
             } catch (TransportException $e) {
@@ -217,6 +247,9 @@ class Manager
             } catch (TransportException $e) {
                 $last = $e;
                 $authRefusal = self::isAuthRefusal($e->getMessage());
+                if ($authRefusal) {
+                    $this->mintCooldownUntil = ($this->now)() + $this->authCooldownSeconds();
+                }
                 // A refused proxy login means this exit's tunnel is dead for
                 // us. Destroy the handle completely FIRST, then rotate; the
                 // next iteration mints on the next exit. This is safe for
@@ -290,6 +323,24 @@ class Manager
         }
     }
 
+    /** Wait out a post-407 mint cooldown, cooperatively when possible. */
+    private function waitMintCooldown(?float $deadlineEpoch): void
+    {
+        while (($this->now)() < $this->mintCooldownUntil) {
+            if ($deadlineEpoch !== null && ($this->now)() >= $deadlineEpoch) {
+                return;
+            }
+            $t = $this->retiring
+                ?? ($this->live['transport'] ?? null)
+                ?? $this->lastTransport;
+            if ($t !== null && method_exists($t, 'yieldNow')) {
+                $t->yieldNow();
+            } else {
+                usleep(10000);
+            }
+        }
+    }
+
     private function ensureTransport(): Transport
     {
         $this->drainRetiring();
@@ -306,8 +357,12 @@ class Manager
         $transport = null;
         try {
             $transport = ($this->factory)();
+            $this->lastTransport = $transport;
             $transport->open($exit);
         } catch (\Throwable $e) {
+            if ($e instanceof TransportException && self::isAuthRefusal($e->getMessage())) {
+                $this->mintCooldownUntil = ($this->now)() + $this->authCooldownSeconds();
+            }
             // The transport may have reached the provider before it threw:
             // close it.
             if ($transport instanceof Transport) {
@@ -329,6 +384,7 @@ class Manager
             'strikes' => 0,
         ];
         $this->servedOrigins = [];
+        $this->mintCooldownUntil = 0.0;
         // A successful open is the evidence that clears this exit's pressure
         // and its shed note: the walk may return to it.
         unset($this->exitPressure[$exit->id]);
