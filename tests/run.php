@@ -539,6 +539,42 @@ check('a 407 mint waits out the cooldown, then serves on one re-mint',
     $coolResp->status === 200 && count($coolTransports) === 2 && $coolElapsed >= 0.25,
     'transports=' . count($coolTransports) . ' elapsed=' . round($coolElapsed, 2));
 
+// Cross-request cooldown: a new caller whose first attempt needs a mint
+// also waits while a 407 cooldown is armed (concurrent callers each
+// starting attempt 1 stormed refusals before).
+$xcDir = tmp_dir();
+$xcTransports = [];
+$xcManager = new class(
+    config([path('a1')], $xcDir, ['dwell' => 0]),
+    static function () use (&$xcTransports): FakeTransport {
+        $t = new FakeTransport();
+        if (count($xcTransports) === 0) {
+            $t->failures = 99;
+            $t->failureMessage = 'transport failure (7): CONNECT tunnel failed, response 407';
+        }
+        $xcTransports[] = $t;
+        return $t;
+    },
+) extends Manager {
+    protected function authCooldownSeconds(): float
+    {
+        return 0.3;
+    }
+};
+$xcThrew = false;
+try {
+    $xcManager->request('origin-a', 'GET', 'https://example.test/x1', [], null, 2.0, [], microtime(true) + 0.001);
+} catch (TransportException) {
+    $xcThrew = true;
+}
+$xcT0 = microtime(true);
+$xcResp = $xcManager->request('origin-a', 'GET', 'https://example.test/x2');
+$xcElapsed = microtime(true) - $xcT0;
+check('a new caller waits the armed 407 cooldown before its first mint',
+    $xcThrew && $xcResp->status === 200 && $xcElapsed >= 0.25,
+    'threw=' . var_export($xcThrew, true) . ' elapsed=' . round($xcElapsed, 2)
+    . ' transports=' . count($xcTransports));
+
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).
 $deadDir = tmp_dir();

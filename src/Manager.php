@@ -200,13 +200,21 @@ class Manager
             }
             // Post-407 mint cooldown: wait out the refusal window before
             // spending another login (deadline-aware; yields cooperatively
-            // so co-tenant fibers keep running on the warm tunnel).
-            if ($attempt > 1 && ($this->now)() < $this->mintCooldownUntil) {
+            // so co-tenant fibers keep running on the warm tunnel). This
+            // applies to EVERY fresh mint, including a new caller's first
+            // attempt: co-tenant requests each starting attempt 1 bypassed
+            // the cooldown and stormed CONNECT refusals across requests
+            // (measured live 2026-12-16: 31 407s / 102 sessions in 30 min).
+            if (($this->now)() < $this->mintCooldownUntil) {
                 $wouldMint = $this->live === null
-                    || !$this->live['transport']->isOpen()
-                    || $this->retiring !== null;
+                    || !$this->live['transport']->isOpen();
                 if ($wouldMint) {
                     $this->waitMintCooldown($deadlineEpoch);
+                    if (($this->now)() < $this->mintCooldownUntil) {
+                        throw $last ?? new TransportException(
+                            'login refused (HTTP 407); mint cooldown active'
+                        );
+                    }
                 }
             }
             try {
