@@ -28,9 +28,6 @@ namespace NordSingleEgress;
  */
 final class CurlTransport implements Transport
 {
-    /** One open TCP connection to the exit proxy at any time. */
-    public const MAX_PROXY_CONNECTIONS = 1;
-
     /** @var \CurlMultiHandle|null */
     private $multi = null;
 
@@ -115,16 +112,12 @@ final class CurlTransport implements Transport
             throw new TransportException('curl_multi_init failed');
         }
         curl_multi_setopt($multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
-        // One TCP connection to the exit, ever. An HTTPS proxy needs a
-        // separate CONNECT tunnel per target origin; without this bound
-        // concurrent easy handles targeting different origins open a
-        // second TCP connection to the same exit while the first is still
-        // open, which is a second live proxy login and is refused with 407
-        // (measured live 2026-12-16: 58 auth failures in 17 minutes on
-        // eligible exits while the warm handle kept serving). One
-        // connection serializes origins and still multiplexes HTTP/2
-        // streams to the same origin.
-        curl_multi_setopt($multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, self::MAX_PROXY_CONNECTIONS);
+        // One multi handle caches one tunnel per target origin. Do not cap
+        // total connections to 1: switching origins would then destroy the
+        // warm tunnel and spend a fresh login on every switch, and rapid
+        // relogins exhaust the account's device/login allowance (measured
+        // live 2026-12-16). The process-wide single-owner rule is one
+        // live CurlTransport, not one TCP connection.
         $this->multi = $multi;
         self::$liveHandles++;
         $this->exit = $exit;
