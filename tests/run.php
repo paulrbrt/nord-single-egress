@@ -708,6 +708,11 @@ try {
 }
 check('socks5h keeps DNS at the exit',
     $proxyType !== null && $proxyType->invoke(null, 'socks5h') === CURLPROXY_SOCKS5_HOSTNAME);
+$curlSrc = (string)file_get_contents(__DIR__ . '/../src/CurlTransport.php');
+check('the curl multi is bounded to one proxy connection',
+    CurlTransport::MAX_PROXY_CONNECTIONS === 1
+    && str_contains($curlSrc, 'CURLMOPT_MAX_TOTAL_CONNECTIONS')
+    && str_contains($curlSrc, 'MAX_PROXY_CONNECTIONS'));
 check('socks5 resolves locally',
     $proxyType !== null && $proxyType->invoke(null, 'socks5') === CURLPROXY_SOCKS5);
 check('http stays an HTTP proxy',
