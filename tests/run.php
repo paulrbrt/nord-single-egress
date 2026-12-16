@@ -587,12 +587,16 @@ $managerDead = new Manager(
     },
 );
 $death = false;
+$deathMessage = '';
 try {
     $managerDead->request('origin-a', 'GET', 'https://example.test/dead');
-} catch (TransportException) {
+} catch (TransportException $e) {
     $death = true;
+    $deathMessage = $e->getMessage();
 }
 check('exhausted attempts surface the transport error', $death);
+check('the failure message names the exit that failed',
+    str_contains($deathMessage, '[exit=a1]'), $deathMessage);
 
 echo "manager: exit pressure, no timers\n";
 $stateDir = tmp_dir();

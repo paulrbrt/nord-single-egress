@@ -253,7 +253,16 @@ class Manager
                 }
                 return $response;
             } catch (TransportException $e) {
-                $last = $e;
+                // Name the exit in the failure message so an operator can
+                // tell a per-exit refusal (one bad server: skip it) from an
+                // account-wide refusal (every exit: space the mints). The
+                // library itself stays neutral: it only reports where the
+                // transport failed.
+                $failedLabel = ($this->live !== null && $this->live['transport'] === $transport)
+                    ? $this->live['path']->id : '';
+                $last = $failedLabel !== ''
+                    ? new TransportException($e->getMessage() . ' [exit=' . $failedLabel . ']', (int)$e->getCode(), $e)
+                    : $e;
                 $authRefusal = self::isAuthRefusal($e->getMessage());
                 if ($authRefusal) {
                     $this->mintCooldownUntil = ($this->now)() + $this->authCooldownSeconds();
