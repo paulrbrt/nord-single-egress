@@ -1,6 +1,6 @@
 {
     "name": "paulrbrt/nord-single-egress",
-    "description": "One egress process for a single-device VPN account: one handle ever, destroyed before its replacement mints, minting unconditionally with no login-rate or session-count gate of its own.",
+    "description": "One egress process for a single-device VPN account: one handle ever, destroyed before its replacement mints, fresh mints budgeted by a persisted rolling window (10 new sessions per 600 s by default).",
     "type": "library",
     "license": "MIT",
     "keywords": [

@@ -2,9 +2,9 @@
 
 **One egress process for a single-device VPN account.** Every worker asks it
 for a request over a local socket; none of them opens its own tunnel. That is
-how a NordVPN-style account — 3 logins per 10 minutes, a 10-device concurrent
-cap — serves an entire fleet without getting throttled, penalised, or
-billed for extra devices.
+how a NordVPN-style account — 10 new authenticated sessions per 10 minutes
+enforced by default, a 10-device concurrent cap — serves an entire fleet
+without getting throttled, penalised, or billed for extra devices.
 
 PHP 8.1+, `ext-curl`, no runtime dependencies. Composer-installable, and the
 test suite runs offline.
@@ -35,9 +35,12 @@ offline tests stand in for a VPN provider with a fake transport.
 A single-device VPN account gives you one credential and two limits, both
 real:
 
-- **a login rate** — how many logins per window per credential. On the
-  measured NordVPN account: **3 logins per 10 minutes**. Every new tunnel is
-  a login; requests riding a live handle are free.
+- **a login budget** — how many new authenticated sessions may be opened per
+  rolling window. The library enforces **10 fresh sessions per 10 minutes** by
+  default (`Config::DEFAULT_MINT_LIMIT` / `Config::DEFAULT_MINT_WINDOW_S`,
+  configurable with `mint_limit` / `mint_window_seconds`), persisted across
+  restarts in `stateDir/mint-window.json`. Every new tunnel is a session;
+  requests riding a live handle are free.
 - **a session cap** — how many tunnels may be OPEN at once across the whole
   account: **10 devices**, shared with the owner's own devices. Opening more
   is treated as account sharing.
@@ -62,7 +65,7 @@ first use from the remembered pin.
 
 | Piece | What it does |
 |---|---|
-| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit. Minting is unconditional — the library keeps no login-rate or session-count accounting; the provider enforces its own account limits. |
+| `Manager` | Owns the one handle. Every origin rides it; rotation destroys it before minting the replacement on the landing exit. Fresh mints are budgeted by a persisted rolling window (default 10 new sessions per 600 s): when the window is spent, a mint waits cooperatively for the next slot or throws `MintLimitException` at the caller's deadline. |
 | `CurlTransport` | The real network transport: the one reusable curl handle, keep-alive, proxy credential, HTTP/2. |
 | `Server` / `Client` | A unix-socket JSON-line protocol. Callers are clients of the one process that owns the handle; restarting a caller never opens or loses a tunnel. |
 | `bin/nord-egress` | `serve`, `request`, `stats`, `rotate`. |
@@ -126,9 +129,14 @@ known to serve.
 
 ## The rules it encodes
 
-1. **A login is spent only when no handle exists.** There is no timer that
-   logs in and no gate in front of a mint: a failed open costs what the
-   provider saw, and healthy traffic on the live handle costs nothing at all.
+1. **A login is spent only when no handle exists, and fresh mints are budgeted.**
+   At most `Config::DEFAULT_MINT_LIMIT` (10) fresh authenticated sessions per
+   `Config::DEFAULT_MINT_WINDOW_S` (600 s) are opened; the count is persisted
+   in `stateDir/mint-window.json` before each open, so restarts and co-tenant
+   processes see the same spend and the last rotation time. When the window is
+   spent a mint waits for the oldest slot to expire (throwing
+   `MintLimitException` if the caller's deadline ends first); healthy traffic
+   on the live handle costs nothing at all.
 2. **Reuse beats re-open.** Every origin rides the one live handle. Fresh
    handles are for first use, rotations and deaths only.
 3. **One handle, never two.** Rotation and death both
@@ -155,7 +163,12 @@ production:
 {
   "warm": [{"origin": "https://api.example.com", "exit": "nord=us-miami", "age_s": 412.7, "strikes": 0}],
   "warm_count": 1,
-  "rotations": 2
+  "rotations": 2,
+  "mint_limit": 10,
+  "mint_window_seconds": 600.0,
+  "mints_in_window": 2,
+  "last_mint_at": 1797879000.0,
+  "next_mint_at": null
 }
 ```
 
@@ -174,9 +187,9 @@ It moves bytes through one exit. It has no opinion about your application:
 - **No provider knowledge.** It does not know which API you call, what a payload
   means, or how your app signs it. Any provider-specific adapter belongs in your
   code, on top of `Manager`.
-- **No queue of requests.** Every caller rides the one handle; minting is
-  unconditional; there is no work queue inside the process, no admission
-  wait, and nothing is buffered on your behalf.
+- **No queue of requests.** Every caller rides the one handle; fresh mints are
+  paced by the rolling mint window; there is no work queue inside the process
+  and nothing is buffered on your behalf.
 
 ## Runs anywhere PHP runs
 
@@ -204,8 +217,9 @@ composer test          # or: php tests/run.php
 
 The suite uses an in-memory transport and a temporary state directory: no
 network, no VPN, no credentials. It covers one-handle reuse,
-destroy-before-mint, unconditional rotation mints, opt-in rotation dwell, the
-retry ladder, and a real client/server roundtrip over a unix socket.
+destroy-before-mint, rotation mints within the rolling mint budget, opt-in
+rotation dwell, the retry ladder, and a real client/server roundtrip over a
+unix socket.
 
 ## When not to use this
 

@@ -36,6 +36,7 @@ use NordSingleEgress\CurlTransport;
 use NordSingleEgress\EgressException;
 use NordSingleEgress\ExitPath;
 use NordSingleEgress\Manager;
+use NordSingleEgress\MintLimitException;
 use NordSingleEgress\Protocol;
 use NordSingleEgress\Response;
 use NordSingleEgress\RotationLedger;
@@ -242,9 +243,9 @@ check('the destroy precedes the mint and never two are open',
 $ohManager->rotate('teardown');
 check('teardown destroys the last handle', $ohTransports[1]->isOpen() === false);
 
-// Minting is unconditional: rotations keep minting past any old window
-// count. (Predecessor-closed-before-open ordering is pinned by the
-// events check above.)
+// Rotations keep minting while the rolling mint window has slots
+// (default 10 fresh sessions per 600 s). (Predecessor-closed-before-open
+// ordering is pinned by the events check above.)
 $stateDir = tmp_dir();
 $umTransports = [];
 $umManager = new Manager(
@@ -260,7 +261,7 @@ for ($i = 1; $i <= 4; $i++) {
     $umManager->rotate('test');
 }
 $umManager->request('origin-a', 'GET', 'https://example.test/u5');
-check('mints proceed unconditionally across rotations',
+check('mints continue across rotations inside the budget',
     count($umTransports) === 5
     && $umTransports[0]->isOpen() === false
     && $umTransports[3]->isOpen() === false
@@ -468,7 +469,7 @@ for ($i = 1; $i <= 12; $i++) {
     $budgetCatalogue[] = path('b' . $i);
 }
 $budgetManager = new Manager(
-    new Config([], $budgetDir, $budgetDir . '/egress.sock', 10.0, 0, null, 'user', 'pass'),
+    new Config([], $budgetDir, $budgetDir . '/egress.sock', 10.0, 0, null, 'user', 'pass', 50, 600.0),
     static function () use (&$budgetTransports): FakeTransport {
         $t = new FakeTransport();
         if (count($budgetTransports) < 10) {
@@ -1333,6 +1334,239 @@ check('claims: an empty candidate list claims nothing',
 $claimClock += 601.0;
 check('claims: stamps outside the window no longer count',
     $reloadedClaims->claimCount('e1', 600) === 0);
+
+echo "manager: rolling mint budget\n";
+check('the default mint limit is 10 fresh sessions',
+    Config::DEFAULT_MINT_LIMIT === 10);
+check('the default mint window is 600 s',
+    Config::DEFAULT_MINT_WINDOW_S === 600.0);
+$parsedMint = Config::fromArray([
+    'state_dir' => tmp_dir(),
+    'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
+    'mint_limit' => 3,
+    'mint_window_seconds' => 45.0,
+]);
+check('fromArray carries the mint budget',
+    $parsedMint->mintLimit === 3 && $parsedMint->mintWindowSeconds === 45.0);
+$badLimit = false;
+try {
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/s.sock', 10.0, 0, null, null, null, 0);
+} catch (\InvalidArgumentException) {
+    $badLimit = true;
+}
+check('a mint limit below one is rejected', $badLimit);
+$badWindow = false;
+try {
+    new Config([path('a1')], tmp_dir(), tmp_dir() . '/s.sock', 10.0, 0, null, null, null, 1, 0.0);
+} catch (\InvalidArgumentException) {
+    $badWindow = true;
+}
+check('a non-positive mint window is rejected', $badWindow);
+
+$mintDir = tmp_dir();
+$mintClock = 50_000.0;
+$mintTransports = [];
+$mintFactory = static function () use (&$mintTransports): FakeTransport {
+    $t = new FakeTransport();
+    $mintTransports[] = $t;
+    return $t;
+};
+$mintNow = static function () use (&$mintClock): float {
+    return $mintClock;
+};
+$mintManager = new Manager(
+    new Config([path('a1'), path('a2')], $mintDir, $mintDir . '/egress.sock', 10.0, 0, null, null, null, 3, 60.0),
+    $mintFactory,
+    $mintNow
+);
+for ($i = 1; $i <= 3; $i++) {
+    $mintManager->request('origin-a', 'GET', 'https://example.test/mint' . $i);
+    $mintManager->rotate('test');
+}
+check('three fresh mints inside the window are allowed',
+    count($mintTransports) === 3);
+$blocked = null;
+try {
+    $mintManager->request(
+        'origin-a', 'GET', 'https://example.test/mint4', [], null, 5.0, [],
+        $mintClock + 5.0
+    );
+} catch (MintLimitException $e) {
+    $blocked = $e;
+}
+check('a fresh mint past the rolling limit is refused with MintLimitException',
+    $blocked instanceof MintLimitException && count($mintTransports) === 3,
+    $blocked instanceof MintLimitException ? $blocked->getMessage() : 'no exception');
+check('the refusal carries limit, window and retry time',
+    $blocked instanceof MintLimitException
+    && $blocked->mintLimit === 3
+    && $blocked->mintWindowSeconds === 60.0
+    && $blocked->retryAfterSeconds > 0.0);
+$mintStats = $mintManager->stats();
+check('stats report the rolling mint window',
+    $mintStats['mint_limit'] === 3
+    && $mintStats['mint_window_seconds'] === 60.0
+    && $mintStats['mints_in_window'] === 3
+    && $mintStats['next_mint_at'] === $mintClock + 60.0,
+    json_encode([
+        $mintStats['mints_in_window'],
+        $mintStats['next_mint_at'],
+        $mintStats['last_mint_at'],
+    ]));
+check('the window is persisted to the state dir',
+    is_file($mintDir . '/mint-window.json')
+    && count((array)(
+        json_decode((string)file_get_contents($mintDir . '/mint-window.json'), true)['mints'] ?? []
+    )) === 3);
+
+// A fresh Manager on the same state dir sees the persisted window: a
+// restart cannot forget how many sessions were just spent.
+$mintTransports = [];
+$mintManager2 = new Manager(
+    new Config([path('a1'), path('a2')], $mintDir, $mintDir . '/egress.sock', 10.0, 0, null, null, null, 3, 60.0),
+    $mintFactory,
+    $mintNow
+);
+$blockedAfterRestart = null;
+try {
+    $mintManager2->request(
+        'origin-a', 'GET', 'https://example.test/mint5', [], null, 5.0, [],
+        $mintClock + 5.0
+    );
+} catch (MintLimitException $e) {
+    $blockedAfterRestart = $e;
+}
+check('the persisted window survives a restart',
+    $blockedAfterRestart instanceof MintLimitException
+    && count($mintTransports) === 0,
+    $blockedAfterRestart instanceof MintLimitException
+        ? $blockedAfterRestart->getMessage() : 'no exception');
+
+// Once the oldest mint leaves the window the next fresh mint is allowed.
+$mintClock += 60.01;
+$mintManager2->request(
+    'origin-a', 'GET', 'https://example.test/mint6', [], null, 5.0, [],
+    $mintClock + 5.0
+);
+check('a slot frees when the oldest mint leaves the window',
+    count($mintTransports) === 1
+    && $mintManager2->stats()['mints_in_window'] === 1);
+
+// A caller with enough deadline waits for the next slot instead of failing.
+$waitDir = tmp_dir();
+$waitClock = 70_000.0;
+$waitTransports = [];
+$waitNow = static function () use (&$waitClock): float {
+    return $waitClock;
+};
+$waitAdvancer = static function (float $until) use (&$waitClock): void {
+    $waitClock = $until;
+};
+$waitManager = new class(
+    new Config([path('a1')], $waitDir, $waitDir . '/egress.sock', 10.0, 0, null, null, null, 1, 30.0),
+    static function () use (&$waitTransports): FakeTransport {
+        $t = new FakeTransport();
+        $waitTransports[] = $t;
+        return $t;
+    },
+    $waitNow,
+    null,
+    $waitAdvancer
+) extends Manager {
+    private \Closure $advancer;
+
+    public function __construct(
+        Config $config,
+        callable $factory,
+        \Closure $now,
+        ?callable $catalogueProvider,
+        \Closure $advancer
+    ) {
+        $this->advancer = $advancer;
+        parent::__construct($config, $factory, $now, $catalogueProvider);
+    }
+
+    protected function waitMintWindow(float $until, ?float $deadlineEpoch = null): void
+    {
+        ($this->advancer)($until);
+    }
+};
+$waitManager->request('origin-a', 'GET', 'https://example.test/wait1');
+$waitManager->rotate('test');
+$waitT0 = $waitClock;
+$waitResp = $waitManager->request(
+    'origin-a', 'GET', 'https://example.test/wait2', [], null, 5.0, [],
+    $waitT0 + 100.0
+);
+check('a caller with enough deadline waits for the next slot and mints',
+    $waitResp->status === 200
+    && count($waitTransports) === 2
+    && $waitClock >= $waitT0 + 30.0,
+    'transports=' . count($waitTransports) . ' clock=' . ($waitClock - $waitT0));
+
+// A failed fresh mint still spends its slot (the reservation is persisted
+// before open): a restart cannot forget the attempt.
+$failMintDir = tmp_dir();
+$failMintClock = 80_000.0;
+$failMintTransports = [];
+$failMintManager = new Manager(
+    new Config([path('a1')], $failMintDir, $failMintDir . '/egress.sock', 10.0, 0, null, null, null, 1, 60.0),
+    static function () use (&$failMintTransports): FakeTransport {
+        $t = new FakeTransport();
+        if (count($failMintTransports) === 0) {
+            $t->openFailures = 1;
+        }
+        $failMintTransports[] = $t;
+        return $t;
+    },
+    static function () use (&$failMintClock): float {
+        return $failMintClock;
+    }
+);
+$failMinted = false;
+try {
+    $failMintManager->request(
+        'origin-a', 'GET', 'https://example.test/failmint', [], null, 5.0, [],
+        $failMintClock + 5.0
+    );
+} catch (\Throwable) {
+    $failMinted = true;
+}
+$failMintBlocked = false;
+try {
+    $failMintManager->request(
+        'origin-a', 'GET', 'https://example.test/failmint2', [], null, 5.0, [],
+        $failMintClock + 5.0
+    );
+} catch (MintLimitException) {
+    $failMintBlocked = true;
+}
+check('a failed fresh mint still spends its window slot',
+    $failMinted && $failMintBlocked && count($failMintTransports) === 1,
+    'transports=' . count($failMintTransports));
+
+// A corrupt mint window fails closed: no transport is minted.
+$corruptMintDir = tmp_dir();
+file_put_contents($corruptMintDir . '/mint-window.json', '{not json');
+$corruptMintTransports = [];
+$corruptMintManager = new Manager(
+    new Config([path('a1')], $corruptMintDir, $corruptMintDir . '/egress.sock', 10.0, 0),
+    static function () use (&$corruptMintTransports): FakeTransport {
+        $t = new FakeTransport();
+        $corruptMintTransports[] = $t;
+        return $t;
+    }
+);
+$corruptMintMsg = '';
+try {
+    $corruptMintManager->request('origin-a', 'GET', 'https://example.test/corruptmint');
+} catch (EgressException $e) {
+    $corruptMintMsg = $e->getMessage();
+}
+check('a corrupt mint window fails closed without minting',
+    str_contains($corruptMintMsg, 'mint window')
+    && $corruptMintTransports === [],
+    $corruptMintMsg);
 
 echo "source: no consumer vocabulary in the shipped classes\n";
 $vocabHits = [];
