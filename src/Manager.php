@@ -36,13 +36,13 @@ namespace NordSingleEgress;
  *   the pressure. Nothing rests on a timer.
  * - **Fresh mints are budgeted.** Every fresh open (first use, rotation,
  *   death) spends one slot in a persisted sliding window: at most
- *   `Config::$mintLimit` (default 10) new authenticated sessions per
- *   `Config::$mintWindowSeconds` (default 600 s). The window lives in
+ *   `Config::MINT_LIMIT` (3) new authenticated sessions per
+ *   `Config::MINT_WINDOW_S` (600 s), enforced unconditionally by the
+ *   library. The window lives in
  *   `stateDir/mint-window.json`, so restarts and co-tenant processes see
  *   the same spend and the last rotation time. When the window is spent,
- *   a fresh mint waits cooperatively for the oldest slot to expire; if
- *   the caller's deadline ends first, it throws MintLimitException and
- *   spends nothing.
+ *   a fresh mint fails immediately with MintLimitException naming the retry
+ *   time; nothing is queued or slept on.
  * - **Restart is kill-and-respawn.** Supervision owns restarts: a stopped
  *   process's successor mints its one handle on first use. No handover
  *   ceremony, no warm-up budget.
@@ -227,7 +227,7 @@ class Manager
                 }
             }
             try {
-                $transport = $this->ensureTransport($deadlineEpoch);
+                $transport = $this->ensureTransport();
             } catch (TransportException $e) {
                 // The mint itself failed: the partial handle was destroyed
                 // and the exit noted inside ensureTransport. The walk
@@ -455,7 +455,7 @@ class Manager
         try {
             $state = $this->readMintWindowState($path);
             $now = ($this->now)();
-            $cutoff = $now - $this->config->mintWindowSeconds;
+            $cutoff = $now - Config::MINT_WINDOW_S;
             $state['mints'] = array_values(array_filter(
                 $state['mints'],
                 static fn(float $ts): bool => $ts > $cutoff
@@ -487,7 +487,7 @@ class Manager
         if (!is_array($data) || !is_array($data['mints'] ?? null)) {
             return ['mints' => [], 'last_rotation_at' => null];
         }
-        $cutoff = ($this->now)() - $this->config->mintWindowSeconds;
+        $cutoff = ($this->now)() - Config::MINT_WINDOW_S;
         $mints = [];
         foreach ($data['mints'] as $ts) {
             if (is_numeric($ts) && (float)$ts > $cutoff) {
@@ -506,71 +506,39 @@ class Manager
      *
      * The reservation is persisted before the transport opens, so a failed
      * open still counts and no restart can forget the spend. When all
-     * `mintLimit` slots are used, waits cooperatively for the oldest to age
-     * out; if the caller's deadline ends first, throws MintLimitException
-     * without spending.
+     * `Config::MINT_LIMIT` slots are used, throws MintLimitException naming
+     * the retry time without spending or sleeping.
      */
-    private function reserveMint(?float $deadlineEpoch): void
+    private function reserveMint(): void
     {
-        $limit = $this->config->mintLimit;
-        $window = $this->config->mintWindowSeconds;
-        while (true) {
-            $waitUntil = null;
-            $now = null;
-            $this->withMintWindow(
-                static function (array $state, float $clock) use ($limit, $window, &$waitUntil, &$now): array {
-                    $now = $clock;
-                    if (count($state['mints']) < $limit) {
-                        $state['mints'][] = $clock;
-                        $state['last_rotation_at'] = $clock;
-                        return $state;
-                    }
-                    $waitUntil = (float)($state['mints'][0] ?? $clock) + $window;
+        $limit = Config::MINT_LIMIT;
+        $window = Config::MINT_WINDOW_S;
+        $waitUntil = null;
+        $now = $this->now ?? microtime(true);
+        $this->withMintWindow(
+            static function (array $state, float $clock) use ($limit, $window, &$waitUntil, &$now): array {
+                $now = $clock;
+                if (count($state['mints']) < $limit) {
+                    $state['mints'][] = $clock;
+                    $state['last_rotation_at'] = $clock;
                     return $state;
                 }
-            );
-            if ($waitUntil === null) {
-                return;
+                $waitUntil = (float)($state['mints'][0] ?? $clock) + $window;
+                return $state;
             }
-            $at = $now ?? ($this->now)();
-            $retryAfter = max(0.0, $waitUntil - $at);
-            if ($deadlineEpoch !== null && $deadlineEpoch < $waitUntil) {
-                throw new MintLimitException(sprintf(
-                    'mint limit: %d fresh sessions per %.0fs already used; next mint allowed in %.1fs',
-                    $limit,
-                    $window,
-                    $retryAfter
-                ), $limit, $window, $retryAfter);
-            }
-            $this->waitMintWindow($waitUntil, $deadlineEpoch);
+        );
+        if ($waitUntil !== null) {
+            $retryAfter = max(0.0, $waitUntil - $now);
+            throw new MintLimitException(sprintf(
+                'mint limit: %d fresh sessions per %.0fs already used; next mint allowed in %.1fs',
+                $limit,
+                $window,
+                $retryAfter
+            ), $limit, $window, $retryAfter);
         }
     }
 
-    /**
-     * Wait cooperatively until the mint window has a free slot or the
-     * caller's deadline ends. Overridable so tests can advance a fake clock.
-     */
-    protected function waitMintWindow(float $until, ?float $deadlineEpoch = null): void
-    {
-        while (($this->now)() < $until) {
-            if ($deadlineEpoch !== null && ($this->now)() >= $deadlineEpoch) {
-                return;
-            }
-            $t = $this->retiring
-                ?? ($this->live['transport'] ?? null)
-                ?? $this->lastTransport;
-            if ($t !== null && method_exists($t, 'yieldNow')) {
-                $t->yieldNow();
-            } else {
-                usleep(10000);
-            }
-            if ($deadlineEpoch !== null && ($this->now)() >= $deadlineEpoch) {
-                return;
-            }
-        }
-    }
-
-    private function ensureTransport(?float $deadlineEpoch = null): Transport
+    private function ensureTransport(): Transport
     {
         $this->drainRetiring();
         if ($this->live !== null) {
@@ -582,7 +550,7 @@ class Manager
             }
         }
 
-        $this->reserveMint($deadlineEpoch);
+        $this->reserveMint();
         $exit = $this->nextExit();
         $transport = null;
         try {
@@ -895,12 +863,12 @@ class Manager
             'walk_cursor' => $this->walkCursor,
             'walk_noted' => count($this->walkNoted),
             'last_rotation_at' => $lastRotationAt > 0.0 ? $lastRotationAt : null,
-            'mint_limit' => $this->config->mintLimit,
-            'mint_window_seconds' => $this->config->mintWindowSeconds,
+            'mint_limit' => Config::MINT_LIMIT,
+            'mint_window_seconds' => Config::MINT_WINDOW_S,
             'mints_in_window' => count($mints),
             'last_mint_at' => $mints !== [] ? max($mints) : null,
-            'next_mint_at' => count($mints) >= $this->config->mintLimit && $mints !== []
-                ? min($mints) + $this->config->mintWindowSeconds : null,
+            'next_mint_at' => count($mints) >= Config::MINT_LIMIT && $mints !== []
+                ? min($mints) + Config::MINT_WINDOW_S : null,
             'paths' => array_map(static fn (ExitPath $p): array => $p->toArray(), $this->config->paths),
             'pressure' => $pressure,
         ];

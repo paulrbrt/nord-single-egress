@@ -244,10 +244,11 @@ $ohManager->rotate('teardown');
 check('teardown destroys the last handle', $ohTransports[1]->isOpen() === false);
 
 // Rotations keep minting while the rolling mint window has slots
-// (default 10 fresh sessions per 600 s). (Predecessor-closed-before-open
+// (3 fresh sessions per 600 s, fixed in the library). (Predecessor-closed-before-open
 // ordering is pinned by the events check above.)
 $stateDir = tmp_dir();
 $umTransports = [];
+$umClock = 30_000.0;
 $umManager = new Manager(
     config([path('a1'), path('a2')], $stateDir, ['dwell' => 0]),
     static function () use (&$umTransports): FakeTransport {
@@ -255,10 +256,14 @@ $umManager = new Manager(
         $umTransports[] = $t;
         return $t;
     },
+    static function () use (&$umClock): float {
+        return $umClock;
+    },
 );
 for ($i = 1; $i <= 4; $i++) {
     $umManager->request('origin-a', 'GET', 'https://example.test/u' . $i);
     $umManager->rotate('test');
+    $umClock += Config::MINT_WINDOW_S + 1.0;
 }
 $umManager->request('origin-a', 'GET', 'https://example.test/u5');
 check('mints continue across rotations inside the budget',
@@ -298,9 +303,11 @@ $walkManager = new Manager(
 );
 $walkManager->request('origin-a', 'GET', 'https://example.test/walk1');
 check('the walk starts at the first candidate', end($walkTransports)->exit?->id === 'w1');
+$walkClock += Config::MINT_WINDOW_S + 1.0;
 $walkManager->reportPressure('origin-a', 'empty');
 $walkManager->request('origin-a', 'GET', 'https://example.test/walk2');
 check('the walk advances past the noted exit', end($walkTransports)->exit?->id === 'w2');
+$walkClock += Config::MINT_WINDOW_S + 1.0;
 $walkManager->rotate('test');
 $failNextOpen = true;
 $walkManager->request('origin-a', 'GET', 'https://example.test/walk3');
@@ -309,6 +316,7 @@ check('a refused mint is destroyed, noted, and the walk continues',
     && $walkTransports[2]->isOpen() === false
     && FakeTransport::$maxLive === 1,
     'last=' . (end($walkTransports)->exit?->id ?? ''));
+$walkClock += Config::MINT_WINDOW_S + 1.0;
 $walkManager2 = new Manager(
     $walkConfig,
     $walkFactory,
@@ -319,6 +327,7 @@ $walkManager2->request('origin-a', 'GET', 'https://example.test/walk4');
 check('the resumed walk retries noted exits immediately (no note suppression)', end($walkTransports)->exit?->id === 'w1',
     'last=' . (end($walkTransports)->exit?->id ?? ''));
 $walkClock = 10_000.0 + Manager::WALK_NOTE_TTL_S + 1;
+$walkClock += Config::MINT_WINDOW_S + 1.0;
 $walkManager2->rotate('test');
 $walkManager2->request('origin-a', 'GET', 'https://example.test/walk5');
 check('the walk continues forwards past the last served exit',
@@ -468,17 +477,21 @@ $budgetCatalogue = [];
 for ($i = 1; $i <= 12; $i++) {
     $budgetCatalogue[] = path('b' . $i);
 }
+$budgetClock = 40_000.0;
 $budgetManager = new Manager(
-    new Config([], $budgetDir, $budgetDir . '/egress.sock', 10.0, 0, null, 'user', 'pass', 50, 600.0),
-    static function () use (&$budgetTransports): FakeTransport {
+    new Config([], $budgetDir, $budgetDir . '/egress.sock', 10.0, 0, null, 'user', 'pass'),
+    static function () use (&$budgetTransports, &$budgetClock): FakeTransport {
         $t = new FakeTransport();
         if (count($budgetTransports) < 10) {
             $t->openFailures = 1;
         }
         $budgetTransports[] = $t;
+        $budgetClock += Config::MINT_WINDOW_S + 1.0;
         return $t;
     },
-    null,
+    static function () use (&$budgetClock): float {
+        return $budgetClock;
+    },
     static fn (): array => $budgetCatalogue,
 );
 $budgetResponse = $budgetManager->request(
@@ -579,12 +592,17 @@ check('a new caller waits the armed 407 cooldown before its first mint',
 // When the exit itself is dead, every attempt fails and the caller sees the
 // transport error (three attempts, then the truth).
 $deadDir = tmp_dir();
+$deadClock = 60_000.0;
 $managerDead = new Manager(
     config([path('a1')], $deadDir, ['dwell' => 0]),
-    static function (): FakeTransport {
+    static function () use (&$deadClock): FakeTransport {
+        $deadClock += Config::MINT_WINDOW_S + 1.0;
         $t = new FakeTransport();
         $t->failures = 99;
         return $t;
+    },
+    static function () use (&$deadClock): float {
+        return $deadClock;
     },
 );
 $death = false;
@@ -645,12 +663,17 @@ check('a successful open clears the exit pressure',
 // when the walk cursor lands on it again.
 $skipDir = tmp_dir();
 $skipTransports = [];
+$skipClock = 50_000.0;
 $skipManager = new Manager(
     config([path('a1'), path('a2'), path('a3')], $skipDir, ['dwell' => 0, 'pin' => 'a1']),
-    static function () use (&$skipTransports): FakeTransport {
+    static function () use (&$skipTransports, &$skipClock): FakeTransport {
         $t = new FakeTransport();
         $skipTransports[] = $t;
+        $skipClock += Config::MINT_WINDOW_S + 1.0;
         return $t;
+    },
+    static function () use (&$skipClock): float {
+        return $skipClock;
     },
 );
 $skipManager->request('o1', 'GET', 'https://example.test/s1');
@@ -1336,32 +1359,18 @@ check('claims: stamps outside the window no longer count',
     $reloadedClaims->claimCount('e1', 600) === 0);
 
 echo "manager: rolling mint budget\n";
-check('the default mint limit is 10 fresh sessions',
-    Config::DEFAULT_MINT_LIMIT === 10);
-check('the default mint window is 600 s',
-    Config::DEFAULT_MINT_WINDOW_S === 600.0);
-$parsedMint = Config::fromArray([
-    'state_dir' => tmp_dir(),
-    'paths' => [['id' => 'a1', 'host' => '127.0.0.1', 'port' => 8080, 'username' => 'u', 'password' => 'p']],
-    'mint_limit' => 3,
-    'mint_window_seconds' => 45.0,
-]);
-check('fromArray carries the mint budget',
-    $parsedMint->mintLimit === 3 && $parsedMint->mintWindowSeconds === 45.0);
-$badLimit = false;
-try {
-    new Config([path('a1')], tmp_dir(), tmp_dir() . '/s.sock', 10.0, 0, null, null, null, 0);
-} catch (\InvalidArgumentException) {
-    $badLimit = true;
-}
-check('a mint limit below one is rejected', $badLimit);
-$badWindow = false;
-try {
-    new Config([path('a1')], tmp_dir(), tmp_dir() . '/s.sock', 10.0, 0, null, null, null, 1, 0.0);
-} catch (\InvalidArgumentException) {
-    $badWindow = true;
-}
-check('a non-positive mint window is rejected', $badWindow);
+check('the library mint limit is 3 fresh sessions',
+    Config::MINT_LIMIT === 3);
+check('the library mint window is 600 s',
+    Config::MINT_WINDOW_S === 600.0);
+$cfgParams = array_map(
+    static fn (\ReflectionParameter $p): string => $p->getName(),
+    (new ReflectionMethod(Config::class, '__construct'))->getParameters()
+);
+check('the mint limit cannot be overridden by Config',
+    !in_array('mintLimit', $cfgParams, true)
+    && !in_array('mintWindowSeconds', $cfgParams, true),
+    implode(',', $cfgParams));
 
 $mintDir = tmp_dir();
 $mintClock = 50_000.0;
@@ -1375,11 +1384,11 @@ $mintNow = static function () use (&$mintClock): float {
     return $mintClock;
 };
 $mintManager = new Manager(
-    new Config([path('a1'), path('a2')], $mintDir, $mintDir . '/egress.sock', 10.0, 0, null, null, null, 3, 60.0),
+    new Config([path('a1'), path('a2')], $mintDir, $mintDir . '/egress.sock', 10.0, 0),
     $mintFactory,
     $mintNow
 );
-for ($i = 1; $i <= 3; $i++) {
+for ($i = 1; $i <= Config::MINT_LIMIT; $i++) {
     $mintManager->request('origin-a', 'GET', 'https://example.test/mint' . $i);
     $mintManager->rotate('test');
 }
@@ -1399,15 +1408,15 @@ check('a fresh mint past the rolling limit is refused with MintLimitException',
     $blocked instanceof MintLimitException ? $blocked->getMessage() : 'no exception');
 check('the refusal carries limit, window and retry time',
     $blocked instanceof MintLimitException
-    && $blocked->mintLimit === 3
-    && $blocked->mintWindowSeconds === 60.0
+    && $blocked->mintLimit === Config::MINT_LIMIT
+    && $blocked->mintWindowSeconds === Config::MINT_WINDOW_S
     && $blocked->retryAfterSeconds > 0.0);
 $mintStats = $mintManager->stats();
 check('stats report the rolling mint window',
     $mintStats['mint_limit'] === 3
-    && $mintStats['mint_window_seconds'] === 60.0
+    && $mintStats['mint_window_seconds'] === 600.0
     && $mintStats['mints_in_window'] === 3
-    && $mintStats['next_mint_at'] === $mintClock + 60.0,
+    && $mintStats['next_mint_at'] === $mintClock + 600.0,
     json_encode([
         $mintStats['mints_in_window'],
         $mintStats['next_mint_at'],
@@ -1423,7 +1432,7 @@ check('the window is persisted to the state dir',
 // restart cannot forget how many sessions were just spent.
 $mintTransports = [];
 $mintManager2 = new Manager(
-    new Config([path('a1'), path('a2')], $mintDir, $mintDir . '/egress.sock', 10.0, 0, null, null, null, 3, 60.0),
+    new Config([path('a1'), path('a2')], $mintDir, $mintDir . '/egress.sock', 10.0, 0),
     $mintFactory,
     $mintNow
 );
@@ -1443,7 +1452,7 @@ check('the persisted window survives a restart',
         ? $blockedAfterRestart->getMessage() : 'no exception');
 
 // Once the oldest mint leaves the window the next fresh mint is allowed.
-$mintClock += 60.01;
+$mintClock += Config::MINT_WINDOW_S + 0.01;
 $mintManager2->request(
     'origin-a', 'GET', 'https://example.test/mint6', [], null, 5.0, [],
     $mintClock + 5.0
@@ -1452,68 +1461,50 @@ check('a slot frees when the oldest mint leaves the window',
     count($mintTransports) === 1
     && $mintManager2->stats()['mints_in_window'] === 1);
 
-// A caller with enough deadline waits for the next slot instead of failing.
-$waitDir = tmp_dir();
-$waitClock = 70_000.0;
-$waitTransports = [];
-$waitNow = static function () use (&$waitClock): float {
-    return $waitClock;
-};
-$waitAdvancer = static function (float $until) use (&$waitClock): void {
-    $waitClock = $until;
-};
-$waitManager = new class(
-    new Config([path('a1')], $waitDir, $waitDir . '/egress.sock', 10.0, 0, null, null, null, 1, 30.0),
-    static function () use (&$waitTransports): FakeTransport {
+// A manager with a fixed fake clock still mints after the window slides.
+$afterDir = tmp_dir();
+$afterClock = 70_000.0;
+$afterTransports = [];
+$afterManager = new Manager(
+    new Config([path('a1')], $afterDir, $afterDir . '/egress.sock', 10.0, 0),
+    static function () use (&$afterTransports): FakeTransport {
         $t = new FakeTransport();
-        $waitTransports[] = $t;
+        $afterTransports[] = $t;
         return $t;
     },
-    $waitNow,
-    null,
-    $waitAdvancer
-) extends Manager {
-    private \Closure $advancer;
-
-    public function __construct(
-        Config $config,
-        callable $factory,
-        \Closure $now,
-        ?callable $catalogueProvider,
-        \Closure $advancer
-    ) {
-        $this->advancer = $advancer;
-        parent::__construct($config, $factory, $now, $catalogueProvider);
+    static function () use (&$afterClock): float {
+        return $afterClock;
     }
-
-    protected function waitMintWindow(float $until, ?float $deadlineEpoch = null): void
-    {
-        ($this->advancer)($until);
-    }
-};
-$waitManager->request('origin-a', 'GET', 'https://example.test/wait1');
-$waitManager->rotate('test');
-$waitT0 = $waitClock;
-$waitResp = $waitManager->request(
-    'origin-a', 'GET', 'https://example.test/wait2', [], null, 5.0, [],
-    $waitT0 + 100.0
 );
-check('a caller with enough deadline waits for the next slot and mints',
-    $waitResp->status === 200
-    && count($waitTransports) === 2
-    && $waitClock >= $waitT0 + 30.0,
-    'transports=' . count($waitTransports) . ' clock=' . ($waitClock - $waitT0));
+$afterBlocked = null;
+for ($i = 1; $i <= Config::MINT_LIMIT + 1; $i++) {
+    if ($i > 1) {
+        $afterManager->rotate('test');
+    }
+    try {
+        $afterManager->request('origin-a', 'GET', 'https://example.test/after' . $i);
+    } catch (MintLimitException $e) {
+        $afterBlocked = $e;
+        break;
+    }
+}
+$afterClock += Config::MINT_WINDOW_S + 0.01;
+$afterManager->request('origin-a', 'GET', 'https://example.test/after-ok');
+check('fail-fast blocks the fourth fresh mint and the window frees it later',
+    $afterBlocked instanceof MintLimitException
+    && count($afterTransports) === Config::MINT_LIMIT + 1,
+    'transports=' . count($afterTransports));
 
-// A failed fresh mint still spends its slot (the reservation is persisted
-// before open): a restart cannot forget the attempt.
+// Failed fresh mints still spend their window slots (the reservation is
+// persisted before open): a restart cannot forget the attempt.
 $failMintDir = tmp_dir();
 $failMintClock = 80_000.0;
 $failMintTransports = [];
 $failMintManager = new Manager(
-    new Config([path('a1')], $failMintDir, $failMintDir . '/egress.sock', 10.0, 0, null, null, null, 1, 60.0),
+    new Config([path('a1'), path('a2')], $failMintDir, $failMintDir . '/egress.sock', 10.0, 0),
     static function () use (&$failMintTransports): FakeTransport {
         $t = new FakeTransport();
-        if (count($failMintTransports) === 0) {
+        if (count($failMintTransports) < 2) {
             $t->openFailures = 1;
         }
         $failMintTransports[] = $t;
@@ -1523,27 +1514,24 @@ $failMintManager = new Manager(
         return $failMintClock;
     }
 );
-$failMinted = false;
-try {
-    $failMintManager->request(
-        'origin-a', 'GET', 'https://example.test/failmint', [], null, 5.0, [],
-        $failMintClock + 5.0
-    );
-} catch (\Throwable) {
-    $failMinted = true;
-}
+$failResp = $failMintManager->request(
+    'origin-a', 'GET', 'https://example.test/failmint', [], null, 10.0
+);
+check('failed fresh mints still spend their window slots',
+    $failResp->status === 200
+    && count($failMintTransports) === 3
+    && $failMintManager->stats()['mints_in_window'] === 3,
+    'transports=' . count($failMintTransports));
+$failMintManager->rotate('test');
 $failMintBlocked = false;
 try {
     $failMintManager->request(
-        'origin-a', 'GET', 'https://example.test/failmint2', [], null, 5.0, [],
-        $failMintClock + 5.0
+        'origin-a', 'GET', 'https://example.test/failmint2', [], null, 5.0
     );
 } catch (MintLimitException) {
     $failMintBlocked = true;
 }
-check('a failed fresh mint still spends its window slot',
-    $failMinted && $failMintBlocked && count($failMintTransports) === 1,
-    'transports=' . count($failMintTransports));
+check('the window stays full after failed mints', $failMintBlocked);
 
 // A corrupt mint window fails closed: no transport is minted.
 $corruptMintDir = tmp_dir();

@@ -21,13 +21,12 @@ final class Config
      */
     public const DEFAULT_REQUEST_TIMEOUT_S = 60.0;
 
-    /** Baseline fresh-mint budget: at most this many new authenticated
-     *  sessions per {@see DEFAULT_MINT_WINDOW_S}. The Manager enforces it
-     *  across rotations and restarts from its persisted mint window. */
-    public const DEFAULT_MINT_LIMIT = 10;
+    /** Fresh authenticated sessions allowed per rolling window. The
+     *  Manager enforces this unconditionally; it is not consumer-configurable. */
+    public const MINT_LIMIT = 3;
 
-    /** Baseline rolling window (seconds) for DEFAULT_MINT_LIMIT. */
-    public const DEFAULT_MINT_WINDOW_S = 600.0;
+    /** Rolling window (seconds) for MINT_LIMIT. */
+    public const MINT_WINDOW_S = 600.0;
 
     /**
      * @param list<ExitPath> $paths configured exits; empty selects catalogue
@@ -45,8 +44,6 @@ final class Config
         public readonly ?string $pin = null,
         public readonly ?string $catalogueUsername = null,
         public readonly ?string $cataloguePassword = null,
-        public readonly int $mintLimit = self::DEFAULT_MINT_LIMIT,
-        public readonly float $mintWindowSeconds = self::DEFAULT_MINT_WINDOW_S,
     ) {
         if ($paths === [] && (($catalogueUsername ?? '') === '' || ($cataloguePassword ?? '') === '')) {
             throw new \InvalidArgumentException(
@@ -55,12 +52,6 @@ final class Config
         }
         if ($requestTimeoutSeconds <= 0) {
             throw new \InvalidArgumentException('requestTimeoutSeconds must be > 0');
-        }
-        if ($mintLimit < 1) {
-            throw new \InvalidArgumentException('mintLimit must be >= 1');
-        }
-        if ($mintWindowSeconds <= 0) {
-            throw new \InvalidArgumentException('mintWindowSeconds must be > 0');
         }
     }
 
@@ -98,8 +89,6 @@ final class Config
             isset($raw['pin']) ? (string)$raw['pin'] : null,
             isset($raw['catalogue_username']) ? (string)$raw['catalogue_username'] : null,
             isset($raw['catalogue_password']) ? (string)$raw['catalogue_password'] : null,
-            (int)($raw['mint_limit'] ?? self::DEFAULT_MINT_LIMIT),
-            (float)($raw['mint_window_seconds'] ?? self::DEFAULT_MINT_WINDOW_S),
         );
     }
 
