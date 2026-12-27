@@ -1,5 +1,11 @@
 # nord-single-egress
 
+> **DEPRECATED.** This library is no longer used or maintained. The unified-book-mcp
+> egress implementation now lives in that repository's Python egress lane:
+> `api/ubm_data/live_brain/egress_lane.py` and
+> `api/ubm_data/live_brain/egress_service.py`.
+> Archiving or deleting this GitHub repository is the owner's action.
+
 **One egress process for a single-device VPN account.** Every worker asks it
 for a request over a local socket; none of them opens its own tunnel. That is
 how a NordVPN-style account — 3 new authenticated sessions per 10 minutes
